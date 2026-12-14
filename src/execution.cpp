@@ -13,7 +13,19 @@ bool Backend::hasEnvironment() {
     return false;
 }
 
-void Backend::prepareEnvironment() { if (hasEnvironment()) m_runtime.prepareEnvironment(); }
+void Backend::prepareEnvironment() {
+    if (!hasEnvironment() || environmentBusy())
+        return;
+    QJsonArray cells;
+    if (m_python && m_runtime.managedEnvironment() && !m_runtime.kernelActive()) {
+        for (int i = 0; i < cellTotal(); ++i) {
+            const auto &cell = m_notebook.at(i);
+            if (cell.json.value("cell_type") == QStringLiteral("code") && !cell.source.isEmpty())
+                cells.append(QJsonObject{{"cell", i + 1}, {"source", cell.source}});
+        }
+    }
+    m_runtime.prepareEnvironment(std::move(cells));
+}
 void Backend::syncEnvironment() { if (hasEnvironment()) m_runtime.syncEnvironment(); }
 void Backend::addDependency(const QString &name) { if (hasEnvironment()) m_runtime.addDependency(name); }
 void Backend::removeDependency(const QString &name) { if (hasEnvironment()) m_runtime.removeDependency(name); }

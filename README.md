@@ -6,19 +6,38 @@ A native, keyboard-driven `.ipynb` editor for Omarchy. Open and inspect notebook
 
 ## Open and run
 
-Open **Notebook Inspector** in the launcher, or run `nbinspect open report.ipynb`. Each window holds one notebook. Select a cell in the outline to jump to it; edit Python, Markdown, or raw cells in place. Text, tracebacks, static PNG/JPEG plots, and HTML tables render inline. Unsupported output formats (including interactive widgets) are preserved on save. Previews are bounded; the notebook retains the original output data.
+Open **Notebook Inspector** in the launcher, or run `nbinspect open report.ipynb`. Each window holds one notebook. Click a cell to select it, or press **F2** to edit the selected cell. Python is highlighted in previews and while editing. Text, tracebacks, static PNG/JPEG plots, and HTML tables render inline. Unsupported output formats (including interactive widgets) are preserved on save. Previews are bounded; the notebook retains the original output data.
 
-Open **Environment → Prepare** on the first run. For an existing uv project, explicit environment actions use that project's manifest, lock, and environment. Otherwise the app keeps a lockable uv project in its own data directory, one per notebook folder. Add dependencies by package name, choose a Python version, or sync from the same panel. Stop the kernel before changing its environment. No dependencies are downloaded when opening a notebook. Cell execution has your normal user permissions, and relative paths are resolved from the notebook's directory.
+Open **Environment → Prepare** before the first run. For a notebook-managed environment, Prepare scans the Python cells for static imports and adds recognized packages with `uv add` (for example, `sklearn` → `scikit-learn`). It skips standard-library and local modules, reports unfamiliar imports in the activity log, and never executes the scanned cells. Add unfamiliar or dynamic dependencies by distribution name in the environment panel. For an existing uv project, Prepare installs only the kernel support packages; inferred dependencies are never added to it. Opening a notebook does not download anything. Cell execution has your normal user permissions and uses the notebook's directory as its working directory.
 
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+N / Ctrl+O | New / open notebook |
 | Ctrl+S / Ctrl+Shift+S | Save / Save As |
 | Ctrl+E | Toggle the environment panel |
+| F2 | Edit the selected cell |
 | Ctrl+Enter | Run the selected cell |
 | Shift+Enter | Run and select the next cell |
 | Ctrl+W / Ctrl+Q | Close notebook / quit |
 | F1 / Ctrl+? | Keyboard help |
+
+## Appearance
+
+**Midnight Iris** is the default and does not follow the desktop theme. Import a JSON palette using **Import Theme…** in the notebook menu, or preview it for one launch with `nbinspect open --theme palette.json report.ipynb`. **Use Default Theme** clears a saved override. A partial palette inherits the app's dark or light colors based on its background.
+
+```json
+{
+  "name": "Warm Paper",
+  "colors": {
+    "background": "#faf7f0",
+    "accent": "#285045",
+    "syntaxKeyword": "#5a315f",
+    "syntaxString": "#297154"
+  }
+}
+```
+
+Optional colors include `surface`, `toolbar`, `editor`, `output`, `foreground`, `muted`, `border`, `accentSoft`, `selection`, `red`, `green`, `cyan`, `amber`, `syntaxDefinition`, `syntaxDecorator`, `syntaxBuiltin`, `syntaxNumber`, `syntaxComment`, and `syntaxOperator`. Use `#RRGGBB` values.
 
 ## Build and check
 

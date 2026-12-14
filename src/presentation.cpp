@@ -8,6 +8,7 @@
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <array>
 
 namespace {
 constexpr qsizetype previewLimit = 32 * 1024;
@@ -64,53 +65,102 @@ class PythonHighlight final : public QSyntaxHighlighter {
 public:
     explicit PythonHighlight(QTextDocument *document) : QSyntaxHighlighter(document) {}
 
+    void setPalette(const QVariantMap &colors) {
+        static const std::array<QString, Count> names{
+            "syntaxKeyword", "syntaxDefinition", "syntaxDecorator", "syntaxBuiltin",
+            "syntaxString", "syntaxNumber", "syntaxComment", "syntaxOperator"};
+        std::array<QColor, Count> next;
+        for (size_t i = 0; i < next.size(); ++i)
+            next[i] = colors.value(names[i]).value<QColor>();
+        if (next == m_palette)
+            return;
+        m_palette = next;
+        for (size_t i = 0; i < next.size(); ++i)
+            m_formats[i].setForeground(next[i]);
+        m_formats[Keyword].setFontWeight(QFont::DemiBold);
+        m_formats[Definition].setFontWeight(QFont::DemiBold);
+        rehighlight();
+    }
+
 private:
+    enum Style { Keyword, Definition, Decorator, Builtin, String, Number, Comment, Operator, Count };
+    std::array<QColor, Count> m_palette;
+    std::array<QTextCharFormat, Count> m_formats;
+
     void highlightBlock(const QString &text) override {
-        static const QSet<QString> keywords{
-            "and", "as", "assert", "async", "await", "break", "case", "class", "continue", "def", "del", "elif",
-            "else", "except", "False", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
-            "match", "None", "nonlocal", "not", "or", "pass", "raise", "return", "True", "try", "while", "with", "yield"};
-        static const QRegularExpression tokens("#.*$|'''|\"\"\"|'(?:\\\\.|[^'\\\\])*'|\"(?:\\\\.|[^\"\\\\])*\"|\\b[0-9][0-9A-Za-z_.]*|\\b[A-Za-z_][A-Za-z_0-9]*");
-        static const QColor stringColor("#43834f"), numberColor("#8269b4"), keywordColor("#407aca"), commentColor("#777d86");
-        const bool color = text.size() <= 4000;
-        const auto mark = [&](qsizetype from, qsizetype to, const QColor &fg) {
-            if (color)
-                setFormat(from, to - from, fg);
+        static const QSet<QStringView> keywords{
+            u"and", u"as", u"assert", u"async", u"await", u"break", u"case", u"class", u"continue", u"def", u"del",
+            u"elif", u"else", u"except", u"False", u"finally", u"for", u"from", u"global", u"if", u"import", u"in",
+            u"is", u"lambda", u"match", u"None", u"nonlocal", u"not", u"or", u"pass", u"raise", u"return", u"True",
+            u"try", u"while", u"with", u"yield"};
+        static const QSet<QStringView> builtins{
+            u"abs", u"all", u"any", u"bool", u"bytes", u"dict", u"enumerate", u"filter", u"float", u"format", u"int",
+            u"isinstance", u"iter", u"len", u"list", u"map", u"max", u"min", u"next", u"object", u"open", u"print",
+            u"range", u"repr", u"reversed", u"round", u"set", u"sorted", u"str", u"sum", u"super", u"tuple", u"type", u"zip"};
+        // Match comments and strings before identifiers so their contents cannot be colored as code.
+        static const QRegularExpression tokens(QString::fromLatin1(
+            R"rx(#[^\n]*|(?:[rRbBuUfFtT]{1,2})?(?:('''|""")|'(?:\\.|[^'\\])*(?:'|$)|"(?:\\.|[^"\\])*(?:"|$))|^[ \t]*(@[\p{L}_][\p{L}\p{N}_.]*)|((?:\b0[xX][0-9a-fA-F_]+|\b0[bB][01_]+|\b0[oO][0-7_]+|(?:\b\d[\d_]*(?:\.[\d_]*)?|\.[\d_]+)(?:[eE][+-]?[\d_]+)?)[jJ]?)|([\p{L}_][\p{L}\p{N}_]*)|[=+\-*/%|&^~<>!:])rx"));
+        const bool keepFormats = text.size() <= 4000;
+        const QStringView line(text);
+        const auto mark = [&](qsizetype start, qsizetype end, Style style) {
+            if (keepFormats && end > start)
+                setFormat(start, end - start, m_formats[style]);
         };
         setCurrentBlockState(0);
         qsizetype i = 0;
         int quote = qMax(0, previousBlockState());
-        while (i < text.size() || quote) {
+        bool nextDefinition = false;
+        while (i < line.size() || quote) {
             if (quote) {
-                const auto closing = text.indexOf(quote == 1 ? "'''" : "\"\"\"", i);
+                const QStringView delimiter = quote == 1 ? QStringView(u"'''") : QStringView(u"\"\"\"");
+                auto closing = line.indexOf(delimiter, i);
+                while (closing >= 0) {
+                    qsizetype back = closing;
+                    while (back > i && line[back - 1] == u'\\')
+                        --back;
+                    if ((closing - back) % 2 == 0)
+                        break;
+                    closing = line.indexOf(delimiter, closing + 1);
+                }
                 if (closing < 0) {
-                    mark(i, text.size(), stringColor);
+                    mark(i, line.size(), String);
                     setCurrentBlockState(quote);
                     return;
                 }
-                mark(i, closing + 3, stringColor);
+                mark(i, closing + 3, String);
                 i = closing + 3;
                 quote = 0;
                 continue;
             }
-            const auto match = tokens.match(text, i);
+            const auto match = tokens.matchView(line, i);
             if (!match.hasMatch())
                 break;
-            const auto word = match.capturedView();
+            const auto token = match.capturedView();
             const auto start = match.capturedStart();
             i = match.capturedEnd();
-            const auto first = word.front();
-            if (word == QStringLiteral("'''") || word == QStringLiteral("\"\"\"")) {
-                quote = first == '\'' ? 1 : 2;
-                mark(start, i, stringColor);
-            } else if (first == '\'' || first == '"') {
-                mark(start, i, stringColor);
-            } else if (first == '#') {
-                mark(start, i, commentColor);
-            } else if (first.isDigit()) {
-                mark(start, i, numberColor);
-            } else if (color && keywords.contains(word.toString())) {
-                mark(start, i, keywordColor);
+            if (match.capturedStart(1) >= 0) {
+                quote = match.capturedView(1).front() == u'\'' ? 1 : 2;
+                mark(start, i, String);
+            } else if (match.capturedStart(2) >= 0) {
+                mark(match.capturedStart(2), i, Decorator);
+            } else if (match.capturedStart(3) >= 0) {
+                mark(start, i, Number);
+            } else if (match.capturedStart(4) >= 0) {
+                if (nextDefinition) {
+                    mark(start, i, Definition);
+                    nextDefinition = false;
+                } else if (keywords.contains(token)) {
+                    mark(start, i, Keyword);
+                    nextDefinition = token == u"def" || token == u"class";
+                } else if (builtins.contains(token) && (start == 0 || line[start - 1] != u'.')) {
+                    mark(start, i, Builtin);
+                }
+            } else if (token.front() == u'#') {
+                mark(start, i, Comment);
+            } else if (token.size() > 1 || token.front() == u'\'' || token.front() == u'"') {
+                mark(start, i, String);
+            } else {
+                mark(start, i, Operator);
             }
         }
     }
@@ -198,13 +248,19 @@ QString Presentation::markdown(const QString &source) {
     return document.toHtml();
 }
 
-void Presentation::highlightPython(QQuickTextDocument *editor, bool enabled) {
+void Presentation::highlightPython(QQuickTextDocument *editor, bool enabled, const QVariantMap &colors) {
     auto *document = editor->textDocument();
-    auto *highlighter = document->property("nbinspectHighlighter").value<QObject *>();
+    auto *highlighter = static_cast<PythonHighlight *>(document->property("nbinspectHighlighter").value<QObject *>());
     if (!enabled) {
-        delete highlighter;
-        document->setProperty("nbinspectHighlighter", {});
-    } else if (!highlighter) {
-        document->setProperty("nbinspectHighlighter", QVariant::fromValue<QObject *>(new PythonHighlight(document)));
+        if (highlighter) {
+            delete highlighter;
+            document->setProperty("nbinspectHighlighter", {});
+        }
+        return;
     }
+    if (!highlighter) {
+        highlighter = new PythonHighlight(document);
+        document->setProperty("nbinspectHighlighter", QVariant::fromValue<QObject *>(highlighter));
+    }
+    highlighter->setPalette(colors);
 }

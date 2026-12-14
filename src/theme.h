@@ -1,17 +1,12 @@
 #pragma once
 
 #include <QColor>
-#include <QFileSystemWatcher>
-#include <QHash>
-#include <QLocalSocket>
 #include <QObject>
-#include <QProcess>
-#include <QTimer>
 #include <QVariantMap>
 
-// Follows the Omarchy theme live: its whole palette, whether it is light or
-// dark, and Hyprland's window rounding as radius.
-class Theme : public QObject {
+class PortalFilePicker;
+
+class Theme final : public QObject {
     Q_OBJECT
     Q_PROPERTY(QColor accent READ accent NOTIFY changed)
     Q_PROPERTY(QColor accentForeground READ accentForeground NOTIFY changed)
@@ -19,50 +14,39 @@ class Theme : public QObject {
     Q_PROPERTY(QColor foreground READ foreground NOTIFY changed)
     Q_PROPERTY(QVariantMap colors READ colors NOTIFY changed)
     Q_PROPERTY(bool light READ light NOTIFY changed)
-    Q_PROPERTY(int radius READ radius NOTIFY changed)
-    Q_PROPERTY(int textSize READ textSize NOTIFY changed)
-
+    Q_PROPERTY(int radius READ radius CONSTANT)
+    Q_PROPERTY(int textSize READ textSize CONSTANT)
+    Q_PROPERTY(QString name READ name NOTIFY changed)
+    Q_PROPERTY(bool overridden READ overridden NOTIFY changed)
+    Q_PROPERTY(QString problem READ problem NOTIFY changed)
 public:
-    // Tests pass a temp directory, a fake hyprctl, and their own event socket.
-    explicit Theme(const QString &currentDirectory = {}, QObject *parent = nullptr, const QString &hyprctl = {},
-                   const QString &hyprlandEvents = {});
-    ~Theme() override;
-
+    explicit Theme(const QString &settingsDirectory = {}, QObject *parent = nullptr);
     QColor accent() const { return color("accent"); }
-    QColor accentForeground() const;
     QColor background() const { return color("background"); }
     QColor foreground() const { return color("foreground"); }
-    QVariantMap colors() const;
+    QColor accentForeground() const;
+    QVariantMap colors() const { return m_colors; }
     bool light() const { return m_light; }
-    int radius() const { return m_radius; }
-    int textSize() const { return m_textSize; }
+    int radius() const { return 11; }
+    int textSize() const { return 14; }
+    QString name() const;
+    bool overridden() const { return m_overridden; }
+    QString problem() const { return m_problem; }
+    bool applyFile(const QString &path, bool persist);
 
-    struct Palette {
-        QHash<QString, QColor> colors;
-        bool light = false;
-    };
-    static Palette readThemeColors(const QString &path);
+    Q_INVOKABLE void chooseOverride();
+    Q_INVOKABLE void reset();
 
 signals:
     void changed();
 
 private:
-    QColor color(const QString &key) const;
-    void reload();
-    void refreshRounding();
+    QColor color(const QString &key) const { return m_colors.value(key).value<QColor>(); }
+    bool fail(QString message);
 
-    QString m_directory;
-    QString m_shellDirectory;
-    QHash<QString, QColor> m_colors;
+    QString m_path, m_name, m_problem;
+    QVariantMap m_colors;
+    bool m_overridden = false;
     bool m_light = false;
-    QFileSystemWatcher m_watcher;
-    QTimer m_debounce;
-    QString m_hyprctl;
-    int m_radius = 0;
-    int m_textSize = 12;
-    bool m_roundingAgain = false;
-    QProcess m_roundingProcess;
-    QTimer m_roundingTimeout;
-    QLocalSocket m_events;
-    QTimer m_reconnect;
+    PortalFilePicker *m_picker = nullptr;
 };

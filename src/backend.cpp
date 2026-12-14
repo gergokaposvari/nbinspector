@@ -65,8 +65,6 @@ QString Backend::title() const {
     return m_path.isEmpty() ? tr("Untitled Notebook") : QFileInfo(m_path).fileName();
 }
 
-void Backend::refreshLanguage() { emit documentChanged(); }
-
 void Backend::setStatus(QString message) {
     if (m_status == message)
         return;
@@ -256,9 +254,9 @@ void Backend::setEditorSource(const QString &key, QQuickTextDocument *document) 
     setSource(key, text);
 }
 
-void Backend::highlightPython(QQuickTextDocument *document, bool enabled) {
+void Backend::highlightPython(QQuickTextDocument *document, bool enabled, const QVariantMap &colors) {
     if (document && document->textDocument())
-        Presentation::highlightPython(document, enabled && m_python);
+        Presentation::highlightPython(document, enabled && m_python, colors);
 }
 
 void Backend::addCell(const QString &kind) {

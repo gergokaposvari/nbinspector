@@ -7,6 +7,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <cerrno>
@@ -66,32 +67,40 @@ void signalProcess(QProcess &process, int signal)
 
 Runtime::Runtime(QObject *parent) : QObject(parent)
 {
-    for (QProcess *process : {&m_uv, &m_bridge}) {
+    for (QProcess *process : {&m_environmentProcess, &m_bridge}) {
         process->setUnixProcessParameters(QProcess::UnixProcessFlag::CreateNewSession
                                           | QProcess::UnixProcessFlag::CloseFileDescriptors);
     }
-    m_uv.setProcessChannelMode(QProcess::MergedChannels);
-    m_uv.setStandardInputFile(QProcess::nullDevice());
-    m_uvDeadline.setSingleShot(true);
+    m_environmentDeadline.setSingleShot(true);
     m_bridgeDeadline.setSingleShot(true);
 
-    connect(&m_uv, &QProcess::readyReadStandardOutput, this, [this] {
-        appendLog(m_logDecoder(m_uv.readAllStandardOutput()));
+    const auto readEnvironmentLog = [this] {
+        readEnvironmentOutput();
         emit changed();
+    };
+    connect(&m_environmentProcess, &QProcess::readyReadStandardOutput, this, readEnvironmentLog);
+    connect(&m_environmentProcess, &QProcess::readyReadStandardError, this, readEnvironmentLog);
+    connect(&m_environmentProcess, &QProcess::started, this, [this] {
+        m_environmentGroup = m_environmentProcess.processId();
+        if (m_cancelled) {
+            signalProcess(m_environmentProcess, SIGTERM);
+        } else if (m_environmentCommands[m_environmentStep - 1].kind == EnvironmentCommandKind::ScanImports) {
+            m_environmentProcess.write(QJsonDocument(std::exchange(m_importCells, {})).toJson(QJsonDocument::Compact));
+            m_environmentProcess.closeWriteChannel();
+        }
     });
-    connect(&m_uv, &QProcess::started, this, [this] {
-        m_uvGroup = m_uv.processId();
-        if (m_cancelled)
-            signalProcess(m_uv, SIGTERM);
-    });
-    connect(&m_uv, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus status) {
+    connect(&m_environmentProcess, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus status) {
         finishEnvironment(exitCode, status);
     });
-    connect(&m_uv, &QProcess::errorOccurred, this, [this](QProcess::ProcessError processError) {
-        if (processError == QProcess::FailedToStart)
-            finishEnvironment(-1, QProcess::CrashExit, tr("Could not start uv: %1").arg(m_uv.errorString()));
+    connect(&m_environmentProcess, &QProcess::errorOccurred, this, [this](QProcess::ProcessError processError) {
+        if (processError == QProcess::FailedToStart) {
+            const bool scanning = m_environmentCommands[m_environmentStep - 1].kind == EnvironmentCommandKind::ScanImports;
+            finishEnvironment(-1, QProcess::CrashExit, scanning
+                ? tr("Could not start Python to validate notebook imports: %1").arg(m_environmentProcess.errorString())
+                : tr("Could not start uv: %1").arg(m_environmentProcess.errorString()));
+        }
     });
-    connect(&m_uvDeadline, &QTimer::timeout, this, [this] { signalProcess(m_uv, SIGKILL); });
+    connect(&m_environmentDeadline, &QTimer::timeout, this, [this] { signalProcess(m_environmentProcess, SIGKILL); });
 
     connect(&m_bridge, &QProcess::readyReadStandardOutput, this, &Runtime::readBridge);
     connect(&m_bridge, &QProcess::readyReadStandardError, this, [this] {
@@ -123,13 +132,13 @@ Runtime::~Runtime()
 {
     // Normal window closure calls stop/cancel and leaves the event loop alive until completion.
     // This also covers destruction when the event loop can no longer deliver those signals.
-    m_uv.disconnect(this);
+    m_environmentProcess.disconnect(this);
     m_bridge.disconnect(this);
     killGroup(m_kernelGroup, SIGKILL);
     if (m_bridge.state() != QProcess::NotRunning)
         signalProcess(m_bridge, SIGKILL);
-    if (m_uv.state() != QProcess::NotRunning)
-        signalProcess(m_uv, SIGKILL);
+    if (m_environmentProcess.state() != QProcess::NotRunning)
+        signalProcess(m_environmentProcess, SIGKILL);
 }
 
 void Runtime::setNotebookDirectory(const QString &path)
@@ -236,38 +245,42 @@ void Runtime::appendLog(const QString &text)
         m_log.remove(0, m_log.size() - logLimit);
 }
 
-void Runtime::prepareEnvironment()
+void Runtime::prepareEnvironment(QJsonArray pythonCells)
 {
-    beginEnvironment({{QStringLiteral("add"), QStringLiteral("--dev"),
-                       QStringLiteral("ipykernel"), QStringLiteral("jupyter-client")}}, true);
+    std::vector<EnvironmentCommand> commands{
+        {{QStringLiteral("add"), QStringLiteral("--dev"), QStringLiteral("ipykernel"), QStringLiteral("jupyter-client")}}
+    };
+    if (m_managed && !pythonCells.isEmpty())
+        commands.push_back({{}, EnvironmentCommandKind::ScanImports});
+    beginEnvironment(std::move(commands), true, std::move(pythonCells));
 }
 
 void Runtime::syncEnvironment()
 {
-    beginEnvironment({{QStringLiteral("sync")}});
+    beginEnvironment({{{QStringLiteral("sync")}}});
 }
 
 void Runtime::addDependency(const QString &requirement)
 {
     if (!requirement.trimmed().isEmpty())
-        beginEnvironment({{QStringLiteral("add"), QStringLiteral("--"), requirement.trimmed()}});
+        beginEnvironment({{{QStringLiteral("add"), QStringLiteral("--"), requirement.trimmed()}}});
 }
 
 void Runtime::removeDependency(const QString &name)
 {
     if (!name.trimmed().isEmpty())
-        beginEnvironment({{QStringLiteral("remove"), QStringLiteral("--"), name.trimmed()}});
+        beginEnvironment({{{QStringLiteral("remove"), QStringLiteral("--"), name.trimmed()}}});
 }
 
 void Runtime::selectPython(const QString &version)
 {
     if (!version.trimmed().isEmpty()) {
-        beginEnvironment({{QStringLiteral("python"), QStringLiteral("pin"), QStringLiteral("--"), version.trimmed()},
-                          {QStringLiteral("sync")}});
+        beginEnvironment({{{QStringLiteral("python"), QStringLiteral("pin"), QStringLiteral("--"), version.trimmed()}},
+                          {{QStringLiteral("sync")}}});
     }
 }
 
-void Runtime::beginEnvironment(std::vector<QStringList> commands, bool prepare)
+void Runtime::beginEnvironment(std::vector<EnvironmentCommand> commands, bool prepare, QJsonArray pythonCells)
 {
     if (kernelActive()) {
         emit error(tr("Stop the kernel before changing its environment."));
@@ -293,21 +306,17 @@ void Runtime::beginEnvironment(std::vector<QStringList> commands, bool prepare)
             emit error(tr("Could not create the notebook environment directory: %1").arg(m_projectDirectory));
             return;
         }
-        commands.insert(commands.begin(), QStringList{QStringLiteral("init"), QStringLiteral("--bare"),
-                                                      QStringLiteral("--no-workspace"), QStringLiteral("--vcs"),
-                                                      QStringLiteral("none"), QStringLiteral("--name"),
-                                                      QStringLiteral("nbinspect-notebook"), m_projectDirectory});
+        commands.insert(commands.begin(), EnvironmentCommand{{QStringLiteral("init"), QStringLiteral("--bare"),
+                                                              QStringLiteral("--no-workspace"), QStringLiteral("--vcs"),
+                                                              QStringLiteral("none"), QStringLiteral("--name"),
+                                                              QStringLiteral("nbinspect-notebook"), m_projectDirectory}});
     }
     m_uvProgram = uv;
     m_environmentCommands = std::move(commands);
     m_environmentStep = 0;
-    auto environment = uvEnvironment();
-    environment.remove(QStringLiteral("UV_NO_SYNC"));
-    // The local pin is the Python selection for the subsequent sync.
-    if (m_environmentCommands.front().front() == QStringLiteral("python"))
-        environment.remove(QStringLiteral("UV_PYTHON"));
-    m_uv.setProcessEnvironment(environment);
-    m_uv.setWorkingDirectory(m_projectDirectory);
+    m_importCells = std::move(pythonCells);
+    m_importWarnings = false;
+    m_environmentProcess.setWorkingDirectory(m_projectDirectory);
     m_log.clear();
     m_cancelled = false;
     m_environmentBusy = true;
@@ -317,19 +326,140 @@ void Runtime::beginEnvironment(std::vector<QStringList> commands, bool prepare)
 
 void Runtime::nextEnvironmentCommand()
 {
-    const auto &command = m_environmentCommands[m_environmentStep++];
-    QStringList arguments{QStringLiteral("--color"), QStringLiteral("never"), QStringLiteral("--no-progress")};
-    if (command.front() != QStringLiteral("init")) {
-        arguments << QStringLiteral("--project") << m_projectDirectory;
-    }
-    arguments.append(command);
+    const auto &[command, kind] = m_environmentCommands[m_environmentStep++];
+    const bool scanning = kind == EnvironmentCommandKind::ScanImports;
+    const bool capturing = scanning || kind == EnvironmentCommandKind::ListDependencies;
+    m_environmentProcess.setProcessChannelMode(capturing ? QProcess::SeparateChannels : QProcess::MergedChannels);
+    m_environmentProcess.setStandardInputFile(scanning ? QString{} : QProcess::nullDevice());
+    m_environmentOutput.clear();
+    m_logDecoder.resetState();
     if (!m_log.isEmpty() && !m_log.endsWith(QLatin1Char('\n')))
         m_log += QLatin1Char('\n');
-    appendLog(QStringLiteral("$ uv ") + (command.front() == QStringLiteral("python")
-        ? QStringLiteral("python pin") : command.front()) + QLatin1Char('\n'));
-    m_logDecoder.resetState();
-    m_uv.start(m_uvProgram, arguments);
+
+    auto environment = uvEnvironment();
+    environment.remove(QStringLiteral("UV_NO_SYNC"));
+    // The local pin is the Python selection for the subsequent sync.
+    if (m_environmentCommands.front().arguments.value(0) == QStringLiteral("python"))
+        environment.remove(QStringLiteral("UV_PYTHON"));
+    if (kind == EnvironmentCommandKind::AddInferred)
+        environment.remove(QStringLiteral("UV_DEV"));
+    m_environmentProcess.setProcessEnvironment(environment);
+
+    if (scanning) {
+        QFile scanner(QStringLiteral(":/import_scanner.py"));
+        if (!scanner.open(QIODevice::ReadOnly)) {
+            finishEnvironment(-1, QProcess::CrashExit, tr("Could not read the bundled Python import scanner."));
+            return;
+        }
+        appendLog(tr("Validating Python imports without running notebook code.") + QLatin1Char('\n'));
+        m_environmentProcess.start(QDir(m_environmentPath).filePath(QStringLiteral("bin/python")),
+            {QStringLiteral("-I"), QStringLiteral("-S"), QStringLiteral("-B"), QStringLiteral("-c"),
+             QString::fromUtf8(scanner.readAll()), m_notebookDirectory});
+    } else {
+        const auto &action = command.front();
+        QStringList arguments{QStringLiteral("--color"), QStringLiteral("never"), QStringLiteral("--no-progress")};
+        if (action != QStringLiteral("init"))
+            arguments << QStringLiteral("--project") << m_projectDirectory;
+        arguments.append(command);
+        appendLog(QStringLiteral("$ uv ") + (action == QStringLiteral("python")
+            ? QStringLiteral("python pin") : action) + QLatin1Char('\n'));
+        m_environmentProcess.start(m_uvProgram, arguments);
+    }
     emit changed();
+}
+
+void Runtime::readEnvironmentOutput()
+{
+    const auto kind = m_environmentCommands[m_environmentStep - 1].kind;
+    auto output = m_environmentProcess.readAllStandardOutput();
+    if (kind == EnvironmentCommandKind::ScanImports || kind == EnvironmentCommandKind::ListDependencies) {
+        if (m_environmentOutput.isEmpty())
+            m_environmentOutput = std::move(output);
+        else
+            m_environmentOutput.append(output);
+        output = m_environmentProcess.readAllStandardError();
+    }
+    appendLog(m_logDecoder(output));
+}
+
+QString Runtime::validateImports()
+{
+    const auto result = QJsonDocument::fromJson(m_environmentOutput).object();
+    const auto packages = result.value(QStringLiteral("packages"));
+    const auto issues = result.value(QStringLiteral("issues"));
+    if (!packages.isArray() || !issues.isArray())
+        return tr("Python import validation returned unreadable results. See the environment log.");
+
+    const auto diagnostics = issues.toArray();
+    m_importWarnings = !diagnostics.isEmpty();
+    for (const auto &value : diagnostics) {
+        const auto issue = value.toObject();
+        const auto kind = issue.value(QStringLiteral("kind")).toString();
+        const int cell = issue.value(QStringLiteral("cell")).toInt();
+        const auto name = issue.value(QStringLiteral("name")).toString();
+        QString message;
+        if (kind == QStringLiteral("unknown"))
+            message = tr("Cell %1: No known distribution for import %2. Add its package manually if needed.").arg(cell).arg(name);
+        else if (kind == QStringLiteral("guarded"))
+            message = tr("Cell %1: Conditional import %2 was not inferred.").arg(cell).arg(name);
+        else if (kind == QStringLiteral("dynamic"))
+            message = tr("Cell %1: Dynamic imports were not inferred.").arg(cell);
+        else if (kind == QStringLiteral("cell_magic"))
+            message = tr("Cell %1: Skipped an unsupported IPython cell magic.").arg(cell);
+        else if (kind == QStringLiteral("line_magic"))
+            message = tr("Cell %1: Skipped IPython magic, shell, or help lines.").arg(cell);
+        else if (kind == QStringLiteral("syntax"))
+            message = tr("Cell %1: Skipped invalid Python (line %2).").arg(cell).arg(issue.value(QStringLiteral("line")).toInt());
+        else
+            return tr("Python import validation returned unreadable results. See the environment log.");
+        appendLog(message + QLatin1Char('\n'));
+    }
+    const auto candidates = packages.toArray();
+    for (const auto &package : candidates)
+        m_inferredPackages.append(package.toString());
+    if (!m_inferredPackages.isEmpty()) {
+        // Use the frozen lock's root edges, not the installed package list, so
+        // a transitive package can still be added as a direct requirement.
+        m_environmentCommands.push_back({{QStringLiteral("tree"), QStringLiteral("--frozen"),
+            QStringLiteral("--universal"), QStringLiteral("--depth"), QStringLiteral("1"), QStringLiteral("--no-dedupe")},
+            EnvironmentCommandKind::ListDependencies});
+    } else {
+        appendLog(tr("No known Python dependencies to add.") + QLatin1Char('\n'));
+    }
+    return {};
+}
+
+QString Runtime::queueInferredDependencies()
+{
+    static const QRegularExpression projectLine(QStringLiteral("^[a-z0-9][a-z0-9-]*(?: v[^ ]+)?$"));
+    static const QRegularExpression dependencyLine(QStringLiteral("^[├└]── ([a-z0-9][a-z0-9-]*)(?:[\\[ ].*)?$"));
+    const auto tree = QString::fromUtf8(m_environmentOutput).trimmed();
+    const auto lines = QStringView(tree).split(QLatin1Char('\n'));
+    const auto failure = [] { return tr("Could not read the managed project's direct dependencies. See the environment log."); };
+    if (!projectLine.matchView(lines.first()).hasMatch()) {
+        appendLog(tree + QLatin1Char('\n'));
+        return failure();
+    }
+    for (qsizetype i = 1; i < lines.size(); ++i) {
+        const auto line = lines.at(i);
+        const auto direct = dependencyLine.matchView(line);
+        if (!direct.hasMatch()) {
+            appendLog(tree + QLatin1Char('\n'));
+            return failure();
+        }
+        if (!line.contains(QStringLiteral(" (extra: ")))
+            m_inferredPackages.removeAll(direct.captured(1));
+    }
+    if (m_inferredPackages.isEmpty()) {
+        appendLog(tr("All known Python dependencies are already declared.") + QLatin1Char('\n'));
+    } else {
+        appendLog(tr("Adding inferred Python dependencies: %1").arg(m_inferredPackages.join(QStringLiteral(", ")))
+                  + QLatin1Char('\n'));
+        QStringList command{QStringLiteral("add"), QStringLiteral("--")};
+        command.append(std::move(m_inferredPackages));
+        m_environmentCommands.push_back({std::move(command), EnvironmentCommandKind::AddInferred});
+    }
+    return {};
 }
 
 void Runtime::cancelEnvironment()
@@ -337,38 +467,53 @@ void Runtime::cancelEnvironment()
     if (!environmentBusy() || m_cancelled)
         return;
     m_cancelled = true;
-    if (m_uv.state() == QProcess::Running)
-        signalProcess(m_uv, SIGTERM);
-    m_uvDeadline.start(cancelDeadline);
+    if (m_environmentProcess.state() == QProcess::Running)
+        signalProcess(m_environmentProcess, SIGTERM);
+    m_environmentDeadline.start(cancelDeadline);
 }
 
-void Runtime::finishEnvironment(int exitCode, QProcess::ExitStatus status, const QString &failure)
+void Runtime::finishEnvironment(int exitCode, QProcess::ExitStatus status, QString report)
 {
-    appendLog(m_logDecoder(m_uv.readAllStandardOutput()));
+    readEnvironmentOutput();
     if (m_cancelled)
-        killGroup(m_uvGroup, SIGKILL);
-    m_uvGroup = 0;
-    if (!m_cancelled && failure.isEmpty() && status == QProcess::NormalExit && exitCode == 0
-        && m_environmentStep < m_environmentCommands.size()) {
-        nextEnvironmentCommand();
-        return;
+        killGroup(m_environmentGroup, SIGKILL);
+    m_environmentGroup = 0;
+    if (!m_cancelled && report.isEmpty()) {
+        const auto kind = m_environmentCommands[m_environmentStep - 1].kind;
+        if (status == QProcess::NormalExit && exitCode == 0) {
+            if (kind == EnvironmentCommandKind::ScanImports)
+                report = validateImports();
+            else if (kind == EnvironmentCommandKind::ListDependencies)
+                report = queueInferredDependencies();
+            if (report.isEmpty() && m_environmentStep < m_environmentCommands.size()) {
+                nextEnvironmentCommand();
+                return;
+            }
+        } else if (kind == EnvironmentCommandKind::ScanImports) {
+            report = tr("Python import validation failed (exit code %1). See the environment log.").arg(exitCode);
+        } else if (kind == EnvironmentCommandKind::ListDependencies) {
+            report = tr("uv could not list direct dependencies (exit code %1). See the environment log.").arg(exitCode);
+        } else if (kind == EnvironmentCommandKind::AddInferred) {
+            report = tr("uv could not add the inferred dependencies (exit code %1). See the environment log.").arg(exitCode);
+        } else {
+            report = tr("uv failed (exit code %1). See the environment log.").arg(exitCode);
+        }
     }
-    m_uvDeadline.stop();
-    QString report = failure;
-    if (m_cancelled) {
-        report.clear();
-        appendLog(QLatin1Char('\n') + tr("Environment operation canceled.") + QLatin1Char('\n'));
-    } else if (report.isEmpty() && (exitCode != 0 || status == QProcess::CrashExit)) {
-        report = tr("uv failed (exit code %1). See the environment log.").arg(exitCode);
-    }
-    if (!report.isEmpty())
-        appendLog(QLatin1Char('\n') + report + QLatin1Char('\n'));
+    m_environmentDeadline.stop();
+    const auto message = m_cancelled ? tr("Environment operation canceled.")
+        : !report.isEmpty() ? report
+        : m_importWarnings ? tr("Environment updated. Review import validation in the environment log.")
+        : tr("Environment updated.");
+    if (m_cancelled || !report.isEmpty() || m_importWarnings)
+        appendLog(QLatin1Char('\n') + message + QLatin1Char('\n'));
     m_environmentBusy = false;
     m_environmentCommands.clear();
+    m_importCells = {};
+    m_environmentOutput.clear();
+    m_inferredPackages.clear();
     m_locks.clear();
     const auto locker = std::move(m_job);
-    emit environmentFinished(m_cancelled ? tr("Environment operation canceled.")
-                                        : report.isEmpty() ? tr("Environment updated.") : report);
+    emit environmentFinished(message);
     emit changed();
 }
 

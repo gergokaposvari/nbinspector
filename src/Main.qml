@@ -20,16 +20,24 @@ ApplicationWindow {
     Material.accent: theme.accent
     Material.background: theme.background
     Material.foreground: theme.foreground
+    palette.window: theme.background
+    palette.windowText: theme.foreground
+    palette.base: theme.colors.editor
+    palette.text: theme.foreground
+    palette.highlight: theme.colors.selection
+    palette.highlightedText: theme.foreground
+    palette.placeholderText: theme.colors.muted
 
-    readonly property bool rightToLeft: translator.rightToLeft
-    readonly property color surface: theme.colors.lighter_background || Qt.tint(theme.background, Qt.alpha(theme.foreground, 0.045))
-    readonly property color line: Qt.alpha(theme.foreground, 0.16)
+    readonly property bool opened: backend.opened
     readonly property int selectedIndex: backend.selected
     readonly property bool kernelRunning: backend.running
-    readonly property bool executable: backend.opened && !kernelRunning && !backend.environmentBusy
+    readonly property bool executable: opened && !kernelRunning && !backend.environmentBusy
     readonly property bool modalQuestion: discardDialog.visible || trustDialog.visible || environmentDialog.visible || inputDialog.visible
-    readonly property bool windowActions: !modalQuestion && !help.visible
-    readonly property bool cellNavigation: windowActions && backend.opened && (outline.activeFocus || notebook.activeFocus)
+    readonly property bool menusOpen: notebookMenu.visible || addMenu.visible
+                                      || (currentCell !== null && currentCell.menuVisible)
+                                      || (environmentVisible && environmentPane.menuVisible)
+    readonly property bool windowActions: !modalQuestion && !help.visible && !menusOpen
+    readonly property var highlightColors: theme.colors
     property bool environmentVisible: false
     property bool quitApproved: false
 
@@ -43,12 +51,26 @@ ApplicationWindow {
     readonly property NotebookCell editedCell: editingKey && currentCell && currentCell.cellKey === editingKey
                                                ? currentCell : null
 
-    component ActionButton: Button {
+    component NotebookMenu: Menu {
+        Material.background: theme.colors.toolbar
         Material.roundedScale: theme.radius
     }
-    component ActionMenuItem: MenuItem {
-        Material.roundedScale: theme.radius
-        LayoutMirroring.enabled: win.rightToLeft
+
+    component BrandMark: Rectangle {
+        implicitWidth: 38
+        implicitHeight: 38
+        radius: theme.radius
+        color: theme.colors.accentSoft
+        border.color: theme.colors.border
+
+        Text {
+            anchors.centerIn: parent
+            text: "[·]"
+            color: theme.accent
+            font.pixelSize: Math.round(win.font.pixelSize * 1.24)
+            font.family: "monospace"
+            font.bold: true
+        }
     }
 
     function kindLabel(kind) {
@@ -68,10 +90,14 @@ ApplicationWindow {
     }
 
     function revealSelection() {
-        if (selectedIndex >= 0 && selectedIndex < notebook.count) {
+        if (selectedIndex >= 0 && selectedIndex < notebook.count)
             notebook.positionViewAtIndex(selectedIndex, ListView.Contain)
-            outline.positionViewAtIndex(selectedIndex, ListView.Contain)
-        }
+    }
+
+    function addCell(kind) {
+        backend.addCell(kind)
+        notebook.forceLayout()
+        Qt.callLater(win.editSelectedCell)
     }
 
     function reconcileSelection() {
@@ -92,8 +118,10 @@ ApplicationWindow {
             populatingEditor = false
         }
         if (editorKind !== cell.cellKind) {
+            const wasCode = editorKind === "code"
             editorKind = cell.cellKind
-            backend.highlightPython(editor.textDocument, editorKind === "code")
+            if (wasCode || editorKind === "code")
+                backend.highlightPython(editor.textDocument, editorKind === "code", highlightColors)
         }
     }
 
@@ -116,9 +144,10 @@ ApplicationWindow {
     function endEditing(focusNotebook) {
         editingKey = ""
         editorModelSource = ""
+        if (editorKind === "code")
+            backend.highlightPython(editor.textDocument, false, highlightColors)
         editorKind = ""
         populatingEditor = true
-        backend.highlightPython(editor.textDocument, false)
         editor.clear()
         populatingEditor = false
         if (focusNotebook)
@@ -136,18 +165,6 @@ ApplicationWindow {
             backend.runCell(key, advance)
     }
 
-    function changeCell(operation, value) {
-        const key = cellKey()
-        if (!key)
-            return
-        switch (operation) {
-        case "move": backend.moveCell(key, value); break
-        case "type": backend.setKind(key, value); break
-        case "delete": backend.deleteCell(key); break
-        case "clear": backend.clearOutputs(key); break
-        }
-    }
-
     function toggleHelp() {
         if (help.opened)
             help.close()
@@ -155,6 +172,16 @@ ApplicationWindow {
             help.open()
     }
 
+    onOpenedChanged: {
+        if (opened)
+            Qt.callLater(() => { if (win.opened && !win.modalQuestion) notebook.forceActiveFocus() })
+        else
+            environmentVisible = false
+    }
+    onHighlightColorsChanged: {
+        if (editorKind === "code")
+            backend.highlightPython(editor.textDocument, true, highlightColors)
+    }
     onSelectedIndexChanged: {
         Qt.callLater(win.reconcileSelection)
         Qt.callLater(win.revealSelection)
@@ -183,8 +210,8 @@ ApplicationWindow {
     Shortcut { objectName: "saveAsShortcut"; sequence: "Ctrl+Shift+S"; enabled: win.windowActions && backend.opened; onActivated: backend.saveAs() }
     Shortcut { objectName: "closeShortcut"; sequence: "Ctrl+W"; enabled: win.windowActions && backend.opened; onActivated: backend.requestClose() }
     Shortcut { objectName: "quitShortcut"; sequence: "Ctrl+Q"; enabled: win.windowActions; onActivated: backend.requestQuit() }
-    Shortcut { objectName: "helpShortcut"; sequence: "F1"; enabled: !win.modalQuestion; onActivated: win.toggleHelp() }
-    Shortcut { sequence: "Ctrl+?"; enabled: !win.modalQuestion; onActivated: win.toggleHelp() }
+    Shortcut { objectName: "helpShortcut"; sequence: "F1"; enabled: !win.modalQuestion && !win.menusOpen; onActivated: win.toggleHelp() }
+    Shortcut { sequence: "Ctrl+?"; enabled: !win.modalQuestion && !win.menusOpen; onActivated: win.toggleHelp() }
     Shortcut { objectName: "runShortcut"; sequence: "Ctrl+Return"; enabled: win.windowActions && win.executable; onActivated: win.runSelected(false) }
     Shortcut { sequence: "Ctrl+Enter"; enabled: win.windowActions && win.executable; onActivated: win.runSelected(false) }
     Shortcut { objectName: "runNextShortcut"; sequence: "Shift+Return"; enabled: win.windowActions && win.executable; onActivated: win.runSelected(true) }
@@ -193,8 +220,6 @@ ApplicationWindow {
     Shortcut { sequence: "Escape"; enabled: win.windowActions && win.editingKey !== ""; onActivated: win.endEditing(true) }
     Shortcut { sequence: "Ctrl+Z"; enabled: win.windowActions && backend.opened; onActivated: backend.undo() }
     Shortcut { sequence: "Ctrl+Shift+Z"; enabled: win.windowActions && backend.opened; onActivated: backend.redo() }
-    Shortcut { sequence: "Up"; enabled: win.cellNavigation; onActivated: win.selectCell(win.selectedIndex - 1, false) }
-    Shortcut { sequence: "Down"; enabled: win.cellNavigation; onActivated: win.selectCell(win.selectedIndex + 1, false) }
 
     Item {
         id: parkedEditor
@@ -207,12 +232,10 @@ ApplicationWindow {
             anchors.fill: parent
             contentWidth: availableWidth
             clip: true
-            LayoutMirroring.enabled: false
-            LayoutMirroring.childrenInherit: true
             background: Rectangle {
-                color: theme.background
-                border.color: win.line
-                radius: Math.min(theme.radius, 4)
+                color: theme.colors.editor
+                border.color: editor.activeFocus ? theme.accent : theme.colors.border
+                radius: theme.radius
             }
 
             TextArea {
@@ -223,9 +246,12 @@ ApplicationWindow {
                 horizontalAlignment: TextEdit.AlignLeft
                 wrapMode: TextEdit.WrapAnywhere
                 font.family: "monospace"
+                padding: 11
+                color: theme.foreground
+                selectionColor: theme.colors.selection
+                selectedTextColor: theme.foreground
                 selectByMouse: true
                 inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
-                Material.roundedScale: theme.radius
                 background: null
 
                 onTextChanged: {
@@ -269,380 +295,419 @@ ApplicationWindow {
         }
     }
 
-    Item {
+    ColumnLayout {
         anchors.fill: parent
-        LayoutMirroring.enabled: win.rightToLeft
-        LayoutMirroring.childrenInherit: true
+        spacing: 0
 
-        ColumnLayout {
-            anchors.fill: parent
-            anchors.margins: 12
-            spacing: 9
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 66
+            color: theme.colors.toolbar
 
             RowLayout {
-                Layout.fillWidth: true
-                spacing: 10
+                anchors.fill: parent
+                anchors.leftMargin: 20
+                anchors.rightMargin: 20
+                spacing: 12
+
+                BrandMark { }
 
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 2
+
                     Label {
                         Layout.fillWidth: true
-                        text: backend.opened ? backend.title : qsTr("Notebook Inspector")
+                        text: win.opened ? backend.title : qsTr("Notebook Inspector")
                         textFormat: Text.PlainText
-                        font.pixelSize: Math.round(win.font.pixelSize * 1.65)
-                        font.bold: true
+                        font.pixelSize: Math.round(win.font.pixelSize * 1.26)
+                        font.weight: Font.DemiBold
                         elide: Text.ElideRight
                     }
+
                     Label {
                         Layout.fillWidth: true
-                        visible: backend.opened
-                        text: backend.dirty ? qsTr("Unsaved changes") : backend.path || qsTr("Not saved yet")
+                        text: win.opened ? (backend.dirty ? qsTr("Unsaved changes") : backend.path || qsTr("Not saved yet"))
+                                         : qsTr("Jupyter notebooks")
                         textFormat: Text.PlainText
-                        opacity: 0.74
+                        color: backend.dirty ? theme.colors.amber : theme.colors.muted
+                        font.pixelSize: Math.max(11, win.font.pixelSize - 2)
                         elide: Text.ElideRight
                     }
                 }
-                Label {
-                    visible: backend.opened && !backend.trusted
-                    text: qsTr("Execution not approved")
-                    color: theme.accent
-                }
-                ActionButton {
-                    objectName: "environmentButton"
-                    text: qsTr("Environment")
-                    visible: backend.opened
-                    checkable: true
-                    checked: win.environmentVisible
-                    onToggled: win.environmentVisible = checked
-                }
-                ToolButton {
-                    objectName: "helpButton"
-                    text: "?"
-                    Accessible.name: qsTr("Keyboard Shortcuts")
-                    ToolTip.visible: hovered
-                    ToolTip.text: qsTr("Keyboard Shortcuts")
-                    Material.roundedScale: theme.radius
-                    onClicked: win.toggleHelp()
-                }
-            }
 
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 5
-
-                ActionButton { objectName: "newButton"; text: qsTr("New"); onClicked: backend.requestNew() }
-                ActionButton { objectName: "openButton"; text: qsTr("Open…"); onClicked: backend.requestOpen() }
-                ActionButton { objectName: "saveButton"; text: qsTr("Save"); enabled: backend.opened; onClicked: backend.save() }
-                ActionButton {
-                    id: fileButton
-                    objectName: "notebookMenuButton"
-                    text: qsTr("Notebook ▾")
-                    onClicked: fileMenu.open()
-
-                    Menu {
-                        id: fileMenu
-                        objectName: "notebookMenu"
-                        parent: fileButton
-                        y: fileButton.height
-                        Material.roundedScale: theme.radius
-                        ActionMenuItem { text: qsTr("Save As…"); enabled: backend.opened; onTriggered: backend.saveAs() }
-                        ActionMenuItem { text: qsTr("Undo"); enabled: backend.opened; onTriggered: backend.undo() }
-                        ActionMenuItem { text: qsTr("Redo"); enabled: backend.opened; onTriggered: backend.redo() }
-                        MenuSeparator { }
-                        ActionMenuItem { text: qsTr("Close Notebook"); enabled: backend.opened; onTriggered: backend.requestClose() }
-                        ActionMenuItem { text: qsTr("Quit"); onTriggered: backend.requestQuit() }
-                    }
-                }
-                Item { Layout.fillWidth: true }
-                ActionButton {
+                NotebookButton {
                     objectName: "runCellButton"
-                    text: qsTr("Run Cell")
-                    enabled: win.executable && win.currentCell !== null && win.currentCell.cellKind === "code"
-                    onClicked: win.runSelected(false)
+                    visible: win.opened
+                    emphasis: NotebookButton.Primary
+                    text: win.kernelRunning ? qsTr("Interrupt") : qsTr("Run Cell")
+                    enabled: win.kernelRunning || (win.executable && win.currentCell !== null
+                             && win.currentCell.index === win.selectedIndex && win.currentCell.cellKind === "code")
+                    onClicked: win.kernelRunning ? backend.interrupt() : win.runSelected(false)
                 }
-                ActionButton {
-                    objectName: "runAllButton"
-                    text: qsTr("Run All")
-                    enabled: win.executable && backend.cellTotal > 0
-                    onClicked: backend.runAll()
-                }
-                ActionButton {
-                    objectName: "interruptButton"
-                    text: qsTr("Interrupt")
-                    enabled: backend.running
-                    onClicked: backend.interrupt()
-                }
-                ActionButton {
-                    id: kernelButton
-                    objectName: "kernelMenuButton"
-                    text: qsTr("Kernel ▾")
-                    enabled: backend.kernelActive
-                    onClicked: kernelMenu.open()
 
-                    Menu {
-                        id: kernelMenu
-                        parent: kernelButton
-                        y: kernelButton.height
-                        Material.roundedScale: theme.radius
-                        ActionMenuItem { objectName: "restartKernelAction"; text: qsTr("Restart Kernel"); onTriggered: backend.restart() }
-                        ActionMenuItem { objectName: "stopKernelAction"; text: qsTr("Stop Kernel"); onTriggered: backend.stopKernel() }
-                    }
-                }
-            }
+                NotebookButton {
+                    id: notebookMenuButton
+                    objectName: "notebookMenuButton"
+                    text: "⋯"
+                    font.pixelSize: 20
+                    Accessible.name: qsTr("Notebook Menu")
+                    ToolTip.visible: hovered && !notebookMenu.opened
+                    ToolTip.text: Accessible.name
+                    onClicked: notebookMenu.open()
 
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                spacing: 10
-                visible: backend.opened
+                    NotebookMenu {
+                        id: notebookMenu
+                        objectName: "notebookMenu"
+                        y: notebookMenuButton.height + 4
 
-                Rectangle {
-                    Layout.preferredWidth: 184
-                    Layout.fillHeight: true
-                    color: win.surface
-                    radius: theme.radius
-                    border.color: win.line
-
-                    ColumnLayout {
-                        anchors.fill: parent
-                        anchors.margins: 9
-                        spacing: 7
-
-                        Label {
-                            Layout.fillWidth: true
-                            text: qsTr("Outline")
-                            font.bold: true
-                            leftPadding: 8
+                        NotebookMenu {
+                            title: qsTr("File")
+                            MenuItem { text: qsTr("New Notebook"); onTriggered: backend.requestNew() }
+                            MenuItem { text: qsTr("Open Notebook…"); onTriggered: backend.requestOpen() }
+                            MenuSeparator { }
+                            MenuItem { text: qsTr("Save"); enabled: win.opened; onTriggered: backend.save() }
+                            MenuItem { text: qsTr("Save As…"); enabled: win.opened; onTriggered: backend.saveAs() }
+                            MenuSeparator { }
+                            MenuItem { text: qsTr("Close Notebook"); enabled: win.opened; onTriggered: backend.requestClose() }
+                            MenuItem { text: qsTr("Quit"); onTriggered: backend.requestQuit() }
                         }
-                        ListView {
-                            id: outline
-                            objectName: "cellOutline"
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            clip: true
-                            model: backend.cells
-                            currentIndex: win.selectedIndex
-                            keyNavigationEnabled: false
-                            activeFocusOnTab: true
-                            spacing: 3
-                            ScrollBar.vertical: ScrollBar { }
 
-                            delegate: ItemDelegate {
-                                required property int index
-                                required property string cellKind
-                                required property string cellLabel
-                                width: outline.width
-                                height: 47
-                                focusPolicy: Qt.NoFocus
-                                highlighted: index === win.selectedIndex
-                                Material.roundedScale: theme.radius
-                                Accessible.name: qsTr("Cell %L1: %2").arg(index + 1).arg(cellLabel || win.kindLabel(cellKind))
-                                contentItem: ColumnLayout {
-                                    spacing: 3
-                                    Label {
-                                        Layout.fillWidth: true
-                                        text: qsTr("%L1  %2").arg(index + 1).arg(win.kindLabel(cellKind))
-                                        elide: Text.ElideRight
-                                        opacity: 0.75
-                                    }
-                                    Label {
-                                        Layout.fillWidth: true
-                                        text: cellLabel
-                                        textFormat: Text.PlainText
-                                        elide: Text.ElideRight
-                                    }
-                                }
-                                onClicked: {
-                                    win.selectCell(index, false)
-                                    outline.forceActiveFocus()
-                                    win.revealSelection()
-                                }
-                                onDoubleClicked: Qt.callLater(win.editSelectedCell)
+                        NotebookMenu {
+                            title: qsTr("Edit")
+                            enabled: win.opened && !win.kernelRunning
+                            MenuItem { text: qsTr("Undo"); onTriggered: backend.undo() }
+                            MenuItem { text: qsTr("Redo"); onTriggered: backend.redo() }
+                        }
+
+                        NotebookMenu {
+                            title: qsTr("Kernel")
+                            enabled: win.opened
+                            MenuItem {
+                                objectName: "runAllButton"
+                                text: qsTr("Run All")
+                                enabled: win.executable && backend.cellTotal > 0
+                                onTriggered: backend.runAll()
                             }
-                        }
-                    }
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    spacing: 6
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 5
-
-                        ActionButton {
-                            id: addButton
-                            objectName: "addCellButton"
-                            text: qsTr("Add Cell ▾")
-                            onClicked: addMenu.open()
-
-                            Menu {
-                                id: addMenu
-                                parent: addButton
-                                y: addButton.height
-                                Material.roundedScale: theme.radius
-                                ActionMenuItem { text: qsTr("Python"); onTriggered: backend.addCell("code") }
-                                ActionMenuItem { text: qsTr("Markdown"); onTriggered: backend.addCell("markdown") }
-                                ActionMenuItem { text: qsTr("Raw"); onTriggered: backend.addCell("raw") }
+                            MenuSeparator { }
+                            MenuItem {
+                                objectName: "interruptButton"
+                                text: qsTr("Interrupt")
+                                enabled: win.kernelRunning
+                                onTriggered: backend.interrupt()
                             }
-                        }
-                        ActionButton {
-                            objectName: "editCellButton"
-                            text: win.editingKey ? qsTr("Show Preview") : qsTr("Edit Cell")
-                            enabled: win.selectedIndex >= 0
-                            onClicked: win.editingKey ? win.endEditing(true) : win.editSelectedCell()
-                        }
-                        ActionButton {
-                            id: cellButton
-                            objectName: "cellMenuButton"
-                            text: qsTr("Cell ▾")
-                            enabled: win.selectedIndex >= 0
-                            onClicked: cellMenu.open()
-
-                            Menu {
-                                id: cellMenu
-                                objectName: "cellMenu"
-                                parent: cellButton
-                                y: cellButton.height
-                                Material.roundedScale: theme.radius
-                                ActionMenuItem { text: qsTr("Move Up"); enabled: win.selectedIndex > 0; onTriggered: win.changeCell("move", -1) }
-                                ActionMenuItem { text: qsTr("Move Down"); enabled: win.selectedIndex + 1 < backend.cellTotal; onTriggered: win.changeCell("move", 1) }
-                                MenuSeparator { }
-                                ActionMenuItem { text: qsTr("Change to Python"); onTriggered: win.changeCell("type", "code") }
-                                ActionMenuItem { text: qsTr("Change to Markdown"); onTriggered: win.changeCell("type", "markdown") }
-                                ActionMenuItem { text: qsTr("Change to Raw"); onTriggered: win.changeCell("type", "raw") }
-                                MenuSeparator { }
-                                ActionMenuItem {
-                                    objectName: "clearOutputsAction"
-                                    text: qsTr("Clear Outputs")
-                                    enabled: win.currentCell !== null && win.currentCell.cellHasOutputs
-                                    onTriggered: win.changeCell("clear")
-                                }
-                                ActionMenuItem { objectName: "deleteCellAction"; text: qsTr("Delete Cell"); onTriggered: win.changeCell("delete") }
+                            MenuItem {
+                                objectName: "restartKernelAction"
+                                text: qsTr("Restart Kernel")
+                                enabled: backend.kernelActive
+                                onTriggered: backend.restart()
                             }
-                        }
-                        Item { Layout.fillWidth: true }
-                    }
-
-                    Item {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-
-                        ListView {
-                            id: notebook
-                            objectName: "notebookCells"
-                            anchors.fill: parent
-                            clip: true
-                            model: backend.cells
-                            currentIndex: win.selectedIndex
-                            keyNavigationEnabled: false
-                            activeFocusOnTab: true
-                            spacing: 8
-                            cacheBuffer: 150
-                            ScrollBar.vertical: ScrollBar { }
-                            onCurrentItemChanged: Qt.callLater(win.reconcileSelection)
-
-                            delegate: NotebookCell {
-                                id: notebookCell
-                                selected: index === win.selectedIndex
-                                editing: win.editingKey === cellKey
-                                kindLabel: win.kindLabel(cellKind)
-                                onCellSourceChanged: win.syncEditor(notebookCell)
-                                onCellKindChanged: win.syncEditor(notebookCell)
-                                onSelectionRequested: if (!editing) win.selectCell(index, true)
-                                onEditingRequested: {
-                                    if (!editing) {
-                                        win.selectCell(index, true)
-                                        Qt.callLater(win.editSelectedCell)
-                                    }
-                                }
-                                onRunRequested: {
-                                    win.selectCell(index, true)
-                                    backend.runCell(cellKey, false)
-                                }
+                            MenuItem {
+                                objectName: "stopKernelAction"
+                                text: qsTr("Stop Kernel")
+                                enabled: backend.kernelActive
+                                onTriggered: backend.stopKernel()
                             }
                         }
 
-                        Label {
-                            anchors.centerIn: parent
-                            width: Math.min(300, parent.width - 24)
-                            visible: backend.cellTotal === 0
-                            text: qsTr("This notebook has no cells. Use Add Cell to start.")
-                            horizontalAlignment: Text.AlignHCenter
-                            wrapMode: Text.Wrap
-                            opacity: 0.8
+                        MenuItem {
+                            objectName: "environmentButton"
+                            text: qsTr("Environment")
+                            enabled: win.opened
+                            checkable: true
+                            checked: win.environmentVisible
+                            onTriggered: win.environmentVisible = !win.environmentVisible
                         }
-                    }
-                }
 
-                EnvironmentPane {
-                    objectName: "environmentPane"
-                    Layout.preferredWidth: 268
-                    Layout.fillHeight: true
-                    visible: win.environmentVisible
-                    onActionRequested: action => environmentDialog.ask(action)
-                    onHideRequested: win.environmentVisible = false
+                        MenuSeparator { }
+
+                        NotebookMenu {
+                            title: qsTr("Appearance")
+                            MenuItem {
+                                id: currentThemeItem
+                                text: qsTr("Theme: %1").arg(theme.name)
+                                enabled: false
+                                contentItem: Label {
+                                    text: currentThemeItem.text
+                                    textFormat: Text.PlainText
+                                    color: theme.colors.muted
+                                    elide: Text.ElideRight
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+                            }
+                            MenuSeparator { }
+                            MenuItem { text: qsTr("Import Theme…"); onTriggered: theme.chooseOverride() }
+                            MenuItem {
+                                text: qsTr("Use Default Theme")
+                                enabled: theme.overridden || theme.problem.length > 0
+                                onTriggered: theme.reset()
+                            }
+                        }
+
+                        MenuItem { text: qsTr("Keyboard Shortcuts"); onTriggered: win.toggleHelp() }
+                    }
                 }
             }
 
             Rectangle {
+                anchors.bottom: parent.bottom
+                width: parent.width
+                height: 1
+                color: theme.colors.border
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 0
+            visible: win.opened
+
+            ColumnLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                visible: !backend.opened
-                color: win.surface
-                border.color: win.line
+                spacing: 0
+
+                Item {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+
+                    ListView {
+                        id: notebook
+                        objectName: "notebookCells"
+                        anchors.fill: parent
+                        clip: true
+                        model: backend.cells
+                        currentIndex: win.selectedIndex
+                        keyNavigationEnabled: false
+                        activeFocusOnTab: true
+                        Accessible.name: qsTr("Notebook Cells")
+                        spacing: 10
+                        cacheBuffer: 150
+                        header: Item { height: 18 }
+                        footer: Item { height: 14 }
+                        ScrollBar.vertical: ScrollBar { }
+                        onCurrentItemChanged: Qt.callLater(win.reconcileSelection)
+
+                        Keys.onPressed: event => {
+                            if (!win.windowActions || editor.activeFocus || event.modifiers !== Qt.NoModifier)
+                                return
+                            switch (event.key) {
+                            case Qt.Key_Up: win.selectCell(win.selectedIndex - 1, false); break
+                            case Qt.Key_Down: win.selectCell(win.selectedIndex + 1, false); break
+                            case Qt.Key_Return:
+                            case Qt.Key_Enter: win.editSelectedCell(); break
+                            case Qt.Key_Insert: addMenu.open(); break
+                            default: return
+                            }
+                            event.accepted = true
+                        }
+
+                        delegate: NotebookCell {
+                            id: notebookCell
+                            selected: index === win.selectedIndex
+                            editing: win.editingKey === cellKey
+                            kindLabel: win.kindLabel(cellKind)
+                            onCellSourceChanged: win.syncEditor(notebookCell)
+                            onCellKindChanged: win.syncEditor(notebookCell)
+                            onSelectionRequested: if (!editing) win.selectCell(index, true)
+                            onEditingRequested: {
+                                if (editing) {
+                                    win.endEditing(true)
+                                } else {
+                                    win.selectCell(index, true)
+                                    Qt.callLater(win.editSelectedCell)
+                                }
+                            }
+                            onRunRequested: {
+                                win.selectCell(index, true)
+                                backend.runCell(cellKey, false)
+                            }
+                        }
+                    }
+
+                    ColumnLayout {
+                        anchors.centerIn: parent
+                        width: Math.min(390, parent.width - 44)
+                        spacing: 7
+                        visible: backend.cellTotal === 0
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("This notebook has no cells.")
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
+                            font.pixelSize: Math.round(win.font.pixelSize * 1.28)
+                            font.weight: Font.DemiBold
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("Add a Python, Markdown, or raw cell to get started.")
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
+                            color: theme.colors.muted
+                        }
+                    }
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: 48
+                    color: theme.colors.background
+
+                    Rectangle {
+                        width: parent.width
+                        height: 1
+                        color: theme.colors.border
+                    }
+
+                    RowLayout {
+                        anchors.centerIn: parent
+                        spacing: 4
+
+                        NotebookButton {
+                            id: addButton
+                            objectName: "addCellButton"
+                            emphasis: NotebookButton.Secondary
+                            text: qsTr("+ Add Cell")
+                            onClicked: addMenu.open()
+
+                            NotebookMenu {
+                                id: addMenu
+                                y: -height - 5
+                                MenuItem { text: qsTr("Python"); onTriggered: win.addCell("code") }
+                                MenuItem { text: qsTr("Markdown"); onTriggered: win.addCell("markdown") }
+                                MenuItem { text: qsTr("Raw"); onTriggered: win.addCell("raw") }
+                            }
+                        }
+                        Label {
+                            visible: win.selectedIndex >= 0
+                            text: qsTr("After cell %L1").arg(win.selectedIndex + 1)
+                            color: theme.colors.muted
+                            leftPadding: 8
+                            rightPadding: 8
+                        }
+                    }
+                }
+            }
+
+            EnvironmentPane {
+                id: environmentPane
+                objectName: "environmentPane"
+                Layout.preferredWidth: 292
+                Layout.fillHeight: true
+                visible: win.environmentVisible
+                onActionRequested: action => environmentDialog.ask(action)
+                onHideRequested: {
+                    win.environmentVisible = false
+                    notebook.forceActiveFocus()
+                }
+            }
+        }
+
+        Item {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            visible: !win.opened
+
+            Rectangle {
+                anchors.centerIn: parent
+                width: Math.min(parent.width - 44, 475)
+                height: welcome.implicitHeight + 62
                 radius: theme.radius
+                color: theme.colors.surface
+                border.color: theme.colors.border
 
                 ColumnLayout {
+                    id: welcome
                     anchors.centerIn: parent
-                    width: Math.min(parent.width - 44, 475)
-                    spacing: 13
+                    width: parent.width - 52
+                    spacing: 10
 
+                    BrandMark { Layout.alignment: Qt.AlignHCenter; Layout.bottomMargin: 5 }
                     Label {
                         Layout.fillWidth: true
                         text: qsTr("No notebook open")
                         horizontalAlignment: Text.AlignHCenter
-                        font.pixelSize: Math.round(win.font.pixelSize * 1.6)
-                        font.bold: true
+                        font.pixelSize: Math.round(win.font.pixelSize * 1.65)
+                        font.weight: Font.DemiBold
                     }
                     Label {
                         Layout.fillWidth: true
                         text: qsTr("Open a Jupyter notebook to inspect its cells and outputs, or create a new one.")
                         wrapMode: Text.Wrap
                         horizontalAlignment: Text.AlignHCenter
-                        opacity: 0.8
+                        color: theme.colors.muted
                     }
                     RowLayout {
                         Layout.alignment: Qt.AlignHCenter
-                        spacing: 10
-                        ActionButton { text: qsTr("Open Notebook…"); onClicked: backend.requestOpen() }
-                        ActionButton { text: qsTr("New Notebook"); onClicked: backend.requestNew() }
+                        Layout.topMargin: 6
+                        spacing: 8
+
+                        NotebookButton {
+                            objectName: "openButton"
+                            text: qsTr("Open Notebook…")
+                            emphasis: NotebookButton.Primary
+                            onClicked: backend.requestOpen()
+                        }
+                        NotebookButton {
+                            objectName: "newButton"
+                            text: qsTr("New Notebook")
+                            emphasis: NotebookButton.Secondary
+                            onClicked: backend.requestNew()
+                        }
                     }
                 }
             }
+        }
 
-            Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: win.line }
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 33
+            color: theme.colors.toolbar
+
+            Rectangle {
+                width: parent.width
+                height: 1
+                color: theme.colors.border
+            }
+
             RowLayout {
-                Layout.fillWidth: true
-                spacing: 12
+                anchors.fill: parent
+                anchors.leftMargin: 20
+                anchors.rightMargin: 20
+                spacing: 14
+
                 Label {
                     id: statusLabel
                     objectName: "statusLabel"
                     Layout.fillWidth: true
-                    text: backend.status || (backend.running ? qsTr("Running…") : "")
+                    text: theme.problem || backend.status || (win.kernelRunning ? qsTr("Running…") : "")
                     textFormat: Text.PlainText
+                    color: theme.problem ? theme.colors.amber : theme.colors.muted
                     elide: Text.ElideRight
-                    ToolTip.visible: statusHover.hovered && truncated
-                    ToolTip.text: text
                     HoverHandler { id: statusHover }
+                    ToolTip {
+                        visible: statusHover.hovered && statusLabel.truncated
+                        width: Math.min(win.width - 40, 480)
+                        contentItem: Label {
+                            text: statusLabel.text
+                            textFormat: Text.PlainText
+                            wrapMode: Text.WrapAnywhere
+                        }
+                    }
                 }
+
                 Label {
-                    visible: backend.opened
-                    text: qsTr("%Ln cells", "", backend.cellTotal)
-                    opacity: 0.75
+                    visible: win.opened && !backend.trusted
+                    text: qsTr("Execution not approved")
+                    color: theme.colors.amber
+                }
+
+                Label {
+                    visible: win.opened
+                    text: backend.cellTotal === 1 ? qsTr("1 cell") : qsTr("%L1 cells").arg(backend.cellTotal)
+                    color: theme.colors.muted
                 }
             }
         }
@@ -652,11 +717,8 @@ ApplicationWindow {
         id: help
         objectName: "help"
         title: qsTr("Keyboard Shortcuts")
-        rightToLeft: win.rightToLeft
 
         ColumnLayout {
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
             spacing: 6
 
             Repeater {
@@ -668,9 +730,10 @@ ApplicationWindow {
                     { keys: "Ctrl+E", action: qsTr("Environment") },
                     { keys: "Ctrl+W", action: qsTr("Close Notebook") },
                     { keys: "Ctrl+Q", action: qsTr("Quit") },
-                    { keys: "F2", action: qsTr("Edit Cell") },
+                    { keys: "Enter / F2", action: qsTr("Edit Cell") },
                     { keys: "Esc", action: qsTr("Show Preview") },
                     { keys: "↑ / ↓", action: qsTr("Select Previous or Next Cell") },
+                    { keys: "Insert", action: qsTr("+ Add Cell") },
                     { keys: "Ctrl+Enter", action: qsTr("Run Cell") },
                     { keys: "Shift+Enter", action: qsTr("Run Cell and Select Next") },
                     { keys: "Ctrl+Z", action: qsTr("Undo") },
@@ -687,7 +750,6 @@ ApplicationWindow {
                         color: theme.accent
                         font.bold: true
                         horizontalAlignment: Text.AlignLeft
-                        LayoutMirroring.enabled: false
                     }
                     Label {
                         Layout.fillWidth: true
@@ -702,7 +764,6 @@ ApplicationWindow {
     NotebookDialog {
         id: discardDialog
         objectName: "discardDialog"
-        rightToLeft: win.rightToLeft
         title: qsTr("Save your changes?")
         property bool pending: false
 
@@ -725,22 +786,26 @@ ApplicationWindow {
         Label {
             text: qsTr("This notebook has unsaved changes. Discarding them cannot be undone.")
             wrapMode: Text.Wrap
-            LayoutMirroring.enabled: win.rightToLeft
         }
         footer: RowLayout {
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
             Item { Layout.fillWidth: true }
-            ActionButton { id: discardCancel; text: qsTr("Cancel"); onClicked: discardDialog.decide("cancel") }
-            ActionButton { objectName: "discardChangesButton"; text: qsTr("Discard"); onClicked: discardDialog.decide("discard") }
-            ActionButton { objectName: "saveChangesButton"; text: qsTr("Save"); Layout.rightMargin: 12; onClicked: discardDialog.decide("save") }
+            NotebookButton { id: discardCancel; text: qsTr("Cancel"); Layout.alignment: Qt.AlignTop; onClicked: discardDialog.decide("cancel") }
+            NotebookButton { objectName: "discardChangesButton"; text: qsTr("Discard"); Layout.alignment: Qt.AlignTop; onClicked: discardDialog.decide("discard") }
+            NotebookButton {
+                objectName: "saveChangesButton"
+                text: qsTr("Save")
+                emphasis: NotebookButton.Primary
+                Layout.rightMargin: 16
+                Layout.bottomMargin: 14
+                Layout.alignment: Qt.AlignTop
+                onClicked: discardDialog.decide("save")
+            }
         }
     }
 
     NotebookDialog {
         id: trustDialog
         objectName: "trustDialog"
-        rightToLeft: win.rightToLeft
         title: qsTr("Allow notebook code to run?")
         property bool pending: false
 
@@ -761,21 +826,25 @@ ApplicationWindow {
         Label {
             text: qsTr("Python cells run with your user permissions. They can read or change files and access the network. Only run code from a notebook you trust.")
             wrapMode: Text.Wrap
-            LayoutMirroring.enabled: win.rightToLeft
         }
         footer: RowLayout {
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
             Item { Layout.fillWidth: true }
-            ActionButton { id: trustCancel; text: qsTr("Cancel"); onClicked: trustDialog.decide(false) }
-            ActionButton { objectName: "allowExecutionButton"; text: qsTr("Allow Execution"); Layout.rightMargin: 12; onClicked: trustDialog.decide(true) }
+            NotebookButton { id: trustCancel; text: qsTr("Cancel"); Layout.alignment: Qt.AlignTop; onClicked: trustDialog.decide(false) }
+            NotebookButton {
+                objectName: "allowExecutionButton"
+                text: qsTr("Allow Execution")
+                emphasis: NotebookButton.Primary
+                Layout.rightMargin: 16
+                Layout.bottomMargin: 14
+                Layout.alignment: Qt.AlignTop
+                onClicked: trustDialog.decide(true)
+            }
         }
     }
 
     NotebookDialog {
         id: environmentDialog
         objectName: "environmentDialog"
-        rightToLeft: win.rightToLeft
         property string action: ""
         readonly property bool needsValue: action === "add" || action === "remove" || action === "python"
 
@@ -810,16 +879,17 @@ ApplicationWindow {
         onOpened: needsValue ? environmentValue.forceActiveFocus() : environmentCancel.forceActiveFocus()
 
         ColumnLayout {
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
             spacing: 10
 
             Label {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
                 text: {
-                    if (backend.managedEnvironment)
+                    if (backend.managedEnvironment) {
+                        if (environmentDialog.action === "prepare")
+                            return qsTr("This scans Python imports and adds only recognized distributions to the notebook’s managed uv environment. Unrecognized import names are not installed. This can download dependencies or Python.")
                         return qsTr("This changes the notebook’s managed environment and can download dependencies or Python.")
+                    }
                     switch (environmentDialog.action) {
                     case "prepare":
                     case "sync": return qsTr("This can update the existing project’s environment and uv.lock.")
@@ -850,14 +920,15 @@ ApplicationWindow {
             }
         }
         footer: RowLayout {
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
             Item { Layout.fillWidth: true }
-            ActionButton { id: environmentCancel; text: qsTr("Cancel"); onClicked: environmentDialog.close() }
-            ActionButton {
+            NotebookButton { id: environmentCancel; text: qsTr("Cancel"); Layout.alignment: Qt.AlignTop; onClicked: environmentDialog.close() }
+            NotebookButton {
                 objectName: "confirmEnvironmentButton"
                 text: qsTr("Continue")
-                Layout.rightMargin: 12
+                emphasis: NotebookButton.Primary
+                Layout.rightMargin: 16
+                Layout.bottomMargin: 14
+                Layout.alignment: Qt.AlignTop
                 enabled: !environmentDialog.needsValue || environmentValue.text.trim().length > 0
                 onClicked: environmentDialog.apply()
             }
@@ -867,7 +938,6 @@ ApplicationWindow {
     NotebookDialog {
         id: inputDialog
         objectName: "kernelInputDialog"
-        rightToLeft: win.rightToLeft
         title: qsTr("Notebook Input")
         property string prompt: ""
         property bool secret: false
@@ -896,8 +966,6 @@ ApplicationWindow {
         onClosed: if (pending) decide(false)
 
         ColumnLayout {
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
             spacing: 10
 
             ScrollView {
@@ -924,11 +992,17 @@ ApplicationWindow {
             }
         }
         footer: RowLayout {
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
             Item { Layout.fillWidth: true }
-            ActionButton { text: qsTr("Cancel"); onClicked: inputDialog.decide(false) }
-            ActionButton { objectName: "submitInputButton"; text: qsTr("Submit"); Layout.rightMargin: 12; onClicked: inputDialog.decide(true) }
+            NotebookButton { text: qsTr("Cancel"); Layout.alignment: Qt.AlignTop; onClicked: inputDialog.decide(false) }
+            NotebookButton {
+                objectName: "submitInputButton"
+                text: qsTr("Submit")
+                emphasis: NotebookButton.Primary
+                Layout.rightMargin: 16
+                Layout.bottomMargin: 14
+                Layout.alignment: Qt.AlignTop
+                onClicked: inputDialog.decide(true)
+            }
         }
     }
 }

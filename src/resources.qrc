@@ -4,10 +4,10 @@
         <file alias="NotebookCell.qml">NotebookCell.qml</file>
         <file alias="EnvironmentPane.qml">EnvironmentPane.qml</file>
         <file alias="NotebookDialog.qml">NotebookDialog.qml</file>
+        <file alias="NotebookButton.qml">NotebookButton.qml</file>
         <file alias="kernel_bridge.py">kernel_bridge.py</file>
+        <file alias="import_scanner.py">import_scanner.py</file>
         <file alias="agent-skill.md">agent-skill.md</file>
         <file alias="nbinspect.svg">../share/nbinspect.svg</file>
-        <file alias="i18n/en.json">i18n/en.json</file>
-        <file alias="i18n/da.json">i18n/da.json</file>
     </qresource>
 </RCC>

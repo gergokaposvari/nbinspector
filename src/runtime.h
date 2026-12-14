@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QObject>
 #include <QProcess>
@@ -32,7 +33,7 @@ public:
     void execute(const QString &code);
     void interrupt();
     void stop();
-    void prepareEnvironment();
+    void prepareEnvironment(QJsonArray pythonCells);
     void syncEnvironment();
     void addDependency(const QString &requirement);
     void removeDependency(const QString &name);
@@ -51,15 +52,23 @@ signals:
 
 private:
     enum class KernelState { Stopped, Starting, Ready, Stopping };
+    enum class EnvironmentCommandKind { Uv, ScanImports, ListDependencies, AddInferred };
+    struct EnvironmentCommand {
+        QStringList arguments;
+        EnvironmentCommandKind kind = EnvironmentCommandKind::Uv;
+    };
 
     bool hasProject() const;
     QString uvExecutable();
     QProcessEnvironment uvEnvironment() const;
     bool lockEnvironment(bool exclusive);
     void appendLog(const QString &text);
-    void beginEnvironment(std::vector<QStringList> commands, bool prepare = false);
+    void beginEnvironment(std::vector<EnvironmentCommand> commands, bool prepare = false, QJsonArray pythonCells = {});
     void nextEnvironmentCommand();
-    void finishEnvironment(int exitCode, QProcess::ExitStatus status, const QString &failure = {});
+    void readEnvironmentOutput();
+    QString validateImports();
+    QString queueInferredDependencies();
+    void finishEnvironment(int exitCode, QProcess::ExitStatus status, QString report = {});
     void readBridge();
     void handleBridge(const QJsonObject &object);
     void sendCommand(const QJsonObject &command);
@@ -72,21 +81,25 @@ private:
     QString m_log;
     bool m_managed = false;
 
-    QProcess m_uv;
+    QProcess m_environmentProcess;
     QProcess m_bridge;
-    QTimer m_uvDeadline;
+    QTimer m_environmentDeadline;
     QTimer m_bridgeDeadline;
     QStringDecoder m_logDecoder{QStringDecoder::Utf8};
     std::vector<std::unique_ptr<QFile>> m_locks;
     std::unique_ptr<QEventLoopLocker> m_job;
     std::unique_ptr<QTemporaryDir> m_bridgeDirectory;
-    std::vector<QStringList> m_environmentCommands;
+    std::vector<EnvironmentCommand> m_environmentCommands;
     std::size_t m_environmentStep = 0;
     QString m_uvProgram;
+    QJsonArray m_importCells;
+    QByteArray m_environmentOutput;
+    QStringList m_inferredPackages;
     QByteArray m_bridgeBuffer;
-    qint64 m_uvGroup = 0;
+    qint64 m_environmentGroup = 0;
     qint64 m_kernelGroup = 0;
     bool m_environmentBusy = false;
+    bool m_importWarnings = false;
     bool m_cancelled = false;
     bool m_reportedBridgeError = false;
     KernelState m_state = KernelState::Stopped;

@@ -3,6 +3,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QRegularExpression>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -33,9 +34,16 @@ private slots:
         QCOMPARE(local.write("local-data"), 10);
         local.close();
 
+        Notebook fixture;
+        fixture.load(Notebook::blank());
+        const auto first = fixture.insert(0, "code");
+        fixture.setOutputs(first, QJsonArray{QJsonObject{
+            {"output_type", "stream"}, {"name", "stdout"}, {"text", "import seaborn\n"}
+        }});
+        QVERIFY2(Notebook::write(path, fixture.snapshot(), {}).error.isEmpty(), qPrintable(path));
+
         Backend backend;
-        backend.requestNew();
-        backend.savePath(path);
+        backend.openPath(path);
         QTRY_COMPARE(backend.path(), path);
         QVERIFY(backend.managedEnvironment());
         QVERIFY(backend.environmentPath().startsWith(directory.filePath("state/")));
@@ -52,17 +60,73 @@ private slots:
         QVERIFY(!QFile::exists(backend.environmentPath()));
         QVERIFY(!QFile::exists(QDir(notebookDirectory).filePath("pyproject.toml")));
 
+        QFile module(QDir(notebookDirectory).filePath("numpy.py"));
+        QVERIFY(module.open(QIODevice::WriteOnly));
+        module.close();
+        QVERIFY(QDir().mkpath(QDir(notebookDirectory).filePath("pandas")));
+        QFile package(QDir(notebookDirectory).filePath("pandas/__init__.py"));
+        QVERIFY(package.open(QIODevice::WriteOnly));
+        package.close();
+        const auto executionMarker = QDir(notebookDirectory).filePath("prepare-must-not-execute");
+        backend.setSource(key(), QStringLiteral(
+            "%%time\n"
+            "%matplotlib inline\n"
+            "from colorama import (\n    Fore,\n    Style,\n)\n"
+            "import json as encoder, pathlib as paths, numpy as np, pandas as pd\n"
+            "from . import relative_marker\n"
+            "import nbinspect_unmapped_dependency\n"
+            "try:\n    import xgboost\nexcept ImportError:\n    pass\n"
+            "__import__('torch')\n"
+            "open('%1', 'w').close()\n").arg(executionMarker));
+        backend.addCell("markdown");
+        backend.setSource(key(1), "import tensorflow");
+        backend.addCell("raw");
+        backend.setSource(key(2), "import catboost");
+        backend.addCell("code");
+        backend.setSource(key(3), "%%bash\nimport lightgbm");
+        backend.addCell("code");
+        backend.setSource(key(4), "import scipy\nif incomplete:");
+        QVERIFY(backend.dirty());
+        QVERIFY(!contents(path).contains("colorama"));
+
         backend.prepareEnvironment();
         QTRY_VERIFY_WITH_TIMEOUT(!backend.environmentBusy(), 45000);
         const auto venv = backend.environmentPath();
         const auto manifest = QFileInfo(venv).absolutePath() + "/pyproject.toml";
         const auto lockfile = QFileInfo(venv).absolutePath() + "/uv.lock";
-        QVERIFY2(contents(manifest).contains("ipykernel"), qPrintable(backend.environmentLog()));
-        QVERIFY2(QFile::exists(venv + "/bin/python"), qPrintable(backend.environmentLog()));
+        const auto preparedManifest = QString::fromUtf8(contents(manifest));
+        const auto log = backend.environmentLog();
+        QVERIFY2(preparedManifest.contains("ipykernel"), qPrintable(log));
+        QVERIFY2(QFile::exists(venv + "/bin/python"), qPrintable(log));
         QVERIFY(QFile::exists(lockfile));
-        backend.addDependency("colorama");
+        const QRegularExpression directDeps("\\[project\\][^\\[]*?\\ndependencies\\s*=\\s*\\[([^\\]]*)\\]");
+        const QRegularExpression coloramaOnly("^\\s*\"colorama(?:[<>=!~][^\"]*)?\",?\\s*$");
+        QVERIFY2(coloramaOnly.match(directDeps.match(preparedManifest).captured(1)).hasMatch(), qPrintable(log));
+        QVERIFY(log.contains("No known distribution for import nbinspect_unmapped_dependency"));
+        QVERIFY(log.contains("Conditional import xgboost was not inferred"));
+        QVERIFY(log.contains("Dynamic imports were not inferred"));
+        QVERIFY(log.contains("Skipped IPython magic, shell, or help lines"));
+        QVERIFY(log.contains("Cell 4: Skipped an unsupported IPython cell magic"));
+        QVERIFY(log.contains("Cell 5: Skipped invalid Python"));
+        QVERIFY(!log.contains("relative_marker"));
+        QVERIFY(backend.status().contains("Review import validation"));
+        QVERIFY(!QFile::exists(executionMarker));
+        QVERIFY(!QFile::exists(QDir(notebookDirectory).filePath("pyproject.toml")));
+        QVERIFY(!QFile::exists(QDir(notebookDirectory).filePath("uv.lock")));
+        QCOMPARE(backend.outputPreview(key()).value(0).toMap().value("text").toString(), QString("import seaborn\n"));
+        QVERIFY(backend.dirty());
+        QVERIFY(!contents(path).contains("colorama"));
+        for (int row = 4; row > 0; --row)
+            backend.deleteCell(key(row));
+
+        backend.addDependency("colorama==0.4.6");
         QTRY_VERIFY_WITH_TIMEOUT(!backend.environmentBusy(), 15000);
-        QVERIFY2(contents(manifest).contains("colorama"), qPrintable(backend.environmentLog()));
+        QVERIFY2(contents(manifest).contains("colorama==0.4.6"), qPrintable(backend.environmentLog()));
+        backend.prepareEnvironment();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.environmentBusy(), 15000);
+        QVERIFY2(contents(manifest).contains("colorama==0.4.6"), qPrintable(backend.environmentLog()));
+        QVERIFY(backend.environmentLog().contains("All known Python dependencies are already declared"));
+        QVERIFY(!backend.environmentLog().contains("Adding inferred Python dependencies"));
         backend.removeDependency("colorama");
         QTRY_VERIFY_WITH_TIMEOUT(!backend.environmentBusy(), 15000);
         QVERIFY2(!contents(manifest).contains("colorama"), qPrintable(backend.environmentLog()));
@@ -135,6 +199,19 @@ private slots:
         QVERIFY(saved.error.isEmpty());
         QCOMPARE(saved.document.cells.at(0).json.value("outputs").toArray().first().toObject().value("ename"), QJsonValue("NameError"));
 
+        auto otherLanguage = saved.document;
+        otherLanguage.root.insert("metadata", QJsonObject{{"kernelspec", QJsonObject{{"language", "julia"}}}});
+        otherLanguage.cells[0].json.insert("source", "import colorama\nimport nbinspect_unmapped_dependency");
+        const auto nonPython = QDir(notebookDirectory).filePath("other.ipynb");
+        QVERIFY(Notebook::write(nonPython, otherLanguage, {}).error.isEmpty());
+        backend.openPath(nonPython);
+        QTRY_COMPARE(backend.path(), nonPython);
+        QVERIFY(backend.managedEnvironment());
+        backend.prepareEnvironment();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.environmentBusy(), 15000);
+        QVERIFY(!contents(manifest).contains("colorama"));
+        QVERIFY(!backend.environmentLog().contains("Validating Python imports"));
+
         qunsetenv("UV_PROJECT_ENVIRONMENT");
         const auto project = directory.filePath("existing");
         QVERIFY(QDir().mkpath(project + "/nested"));
@@ -146,6 +223,12 @@ private slots:
         QTRY_COMPARE(backend.path(), nested);
         QVERIFY(!backend.managedEnvironment());
         QCOMPARE(backend.environmentPath(), project + "/.venv");
+        backend.setSource(key(), "import colorama\nimport nbinspect_unmapped_dependency");
+        backend.prepareEnvironment();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.environmentBusy(), 15000);
+        QVERIFY2(backend.status() == QStringLiteral("Environment updated."), qPrintable(backend.environmentLog()));
+        QVERIFY(!contents(project + "/pyproject.toml").contains("colorama"));
+        QVERIFY(!backend.environmentLog().contains("Validating Python imports"));
         backend.syncEnvironment();
         QTRY_VERIFY_WITH_TIMEOUT(!backend.environmentBusy(), 15000);
         QVERIFY2(QFile::exists(backend.environmentPath() + "/bin/python"), qPrintable(backend.environmentLog()));

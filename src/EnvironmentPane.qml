@@ -9,21 +9,16 @@ Rectangle {
     signal actionRequested(string action)
     signal hideRequested()
 
-    color: theme.colors.lighter_background || Qt.tint(theme.background, Qt.alpha(theme.foreground, 0.045))
-    border.color: Qt.alpha(theme.foreground, 0.14)
-    radius: theme.radius
+    readonly property bool canManage: backend.opened && !backend.environmentBusy && !backend.running
+    readonly property alias menuVisible: manageMenu.visible
 
-    component EnvironmentButton: Button {
-        Layout.fillWidth: true
-        Layout.preferredHeight: 36
-        Material.roundedScale: theme.radius
-        enabled: backend.opened && !backend.environmentBusy && !backend.running
-    }
+    color: theme.colors.surface
+    border.color: theme.colors.border
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 12
-        spacing: 5
+        anchors.margins: 15
+        spacing: 10
 
         RowLayout {
             Layout.fillWidth: true
@@ -31,14 +26,16 @@ Rectangle {
             Label {
                 Layout.fillWidth: true
                 text: qsTr("Environment")
-                font.bold: true
+                font.pixelSize: Math.round(theme.textSize * 1.18)
+                font.weight: Font.DemiBold
             }
-            ToolButton {
+            NotebookButton {
                 objectName: "hideEnvironmentButton"
-                Layout.preferredHeight: 32
                 text: "×"
+                font.pixelSize: 18
                 Accessible.name: qsTr("Hide Environment")
-                Material.roundedScale: theme.radius
+                ToolTip.visible: hovered
+                ToolTip.text: Accessible.name
                 onClicked: pane.hideRequested()
             }
         }
@@ -47,7 +44,7 @@ Rectangle {
             Layout.fillWidth: true
             text: backend.managedEnvironment ? qsTr("Notebook-managed uv environment") : qsTr("Existing uv project")
             wrapMode: Text.Wrap
-            font.bold: true
+            font.weight: Font.DemiBold
         }
         Label {
             Layout.fillWidth: true
@@ -55,96 +52,140 @@ Rectangle {
             textFormat: Text.PlainText
             visible: text.length > 0
             wrapMode: Text.WrapAnywhere
+            maximumLineCount: 3
+            elide: Text.ElideRight
+            color: theme.colors.muted
             font.family: "monospace"
             horizontalAlignment: Text.AlignLeft
-            LayoutMirroring.enabled: false
         }
-        Label {
+
+        RowLayout {
             Layout.fillWidth: true
-            text: backend.environmentBusy ? qsTr("Working on the environment…")
-                                          : backend.running ? qsTr("Kernel busy")
-                                                            : backend.kernelActive ? qsTr("Kernel ready") : qsTr("Kernel stopped")
-            wrapMode: Text.Wrap
-            opacity: 0.78
+            spacing: 7
+
+            Rectangle {
+                implicitWidth: 7
+                implicitHeight: 7
+                radius: 4
+                color: backend.environmentBusy || backend.running ? theme.colors.amber
+                       : backend.kernelActive ? theme.colors.green : theme.colors.muted
+            }
+            Label {
+                Layout.fillWidth: true
+                text: backend.environmentBusy ? qsTr("Working on the environment…")
+                                              : backend.running ? qsTr("Kernel busy")
+                                                                : backend.kernelActive ? qsTr("Kernel ready") : qsTr("Kernel stopped")
+                wrapMode: Text.Wrap
+                color: theme.colors.muted
+            }
         }
 
         RowLayout {
             Layout.fillWidth: true
             spacing: 6
 
-            EnvironmentButton {
+            NotebookButton {
                 objectName: "prepareEnvironmentButton"
+                Layout.fillWidth: true
+                visible: !backend.environmentBusy
+                enabled: pane.canManage
+                emphasis: NotebookButton.Primary
                 text: qsTr("Prepare")
                 onClicked: pane.actionRequested("prepare")
             }
-            EnvironmentButton {
-                objectName: "syncEnvironmentButton"
-                text: qsTr("Sync")
-                onClicked: pane.actionRequested("sync")
+            NotebookButton {
+                id: manageButton
+                Layout.fillWidth: true
+                visible: !backend.environmentBusy
+                enabled: pane.canManage
+                emphasis: NotebookButton.Secondary
+                text: qsTr("Manage ▾")
+                onClicked: manageMenu.open()
+
+                Menu {
+                    id: manageMenu
+                    y: manageButton.height + 4
+                    Material.background: theme.colors.toolbar
+                    Material.roundedScale: theme.radius
+
+                    MenuItem {
+                        objectName: "syncEnvironmentButton"
+                        text: qsTr("Sync")
+                        onTriggered: pane.actionRequested("sync")
+                    }
+                    MenuSeparator { }
+                    MenuItem {
+                        objectName: "addDependencyButton"
+                        text: qsTr("Add Dependency…")
+                        onTriggered: pane.actionRequested("add")
+                    }
+                    MenuItem {
+                        objectName: "removeDependencyButton"
+                        text: qsTr("Remove Dependency…")
+                        onTriggered: pane.actionRequested("remove")
+                    }
+                    MenuItem {
+                        objectName: "selectPythonButton"
+                        text: qsTr("Python Version…")
+                        onTriggered: pane.actionRequested("python")
+                    }
+                }
             }
-        }
-        EnvironmentButton {
-            objectName: "addDependencyButton"
-            text: qsTr("Add Dependency…")
-            onClicked: pane.actionRequested("add")
-        }
-        EnvironmentButton {
-            objectName: "removeDependencyButton"
-            text: qsTr("Remove Dependency…")
-            onClicked: pane.actionRequested("remove")
-        }
-        EnvironmentButton {
-            objectName: "selectPythonButton"
-            text: qsTr("Python Version…")
-            onClicked: pane.actionRequested("python")
-        }
-        EnvironmentButton {
-            objectName: "cancelEnvironmentButton"
-            text: qsTr("Cancel Environment Task")
-            visible: backend.environmentBusy
-            enabled: backend.environmentBusy
-            onClicked: backend.cancelEnvironment()
+            NotebookButton {
+                objectName: "cancelEnvironmentButton"
+                Layout.fillWidth: true
+                text: qsTr("Cancel Environment Task")
+                visible: backend.environmentBusy
+                emphasis: NotebookButton.Secondary
+                onClicked: backend.cancelEnvironment()
+            }
         }
 
         Label {
             Layout.fillWidth: true
-            Layout.topMargin: 8
+            Layout.topMargin: 6
             text: qsTr("Activity Log")
-            font.bold: true
+            font.weight: Font.DemiBold
         }
 
-        ScrollView {
-            objectName: "environmentLogView"
+        Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            clip: true
-            contentWidth: availableWidth
-            visible: backend.environmentLog.length > 0
+            radius: theme.radius
+            color: theme.colors.output
 
-            TextArea {
-                text: backend.environmentLog
-                textFormat: TextEdit.PlainText
-                horizontalAlignment: TextEdit.AlignLeft
-                LayoutMirroring.enabled: false
-                wrapMode: TextEdit.WrapAnywhere
-                readOnly: true
-                selectByMouse: true
-                font.family: "monospace"
-                Accessible.name: qsTr("Activity Log")
-                Material.roundedScale: theme.radius
-                background: null
+            ScrollView {
+                objectName: "environmentLogView"
+                anchors.fill: parent
+                clip: true
+                contentWidth: availableWidth
+                visible: backend.environmentLog.length > 0
+
+                TextArea {
+                    text: backend.environmentLog
+                    textFormat: TextEdit.PlainText
+                    horizontalAlignment: TextEdit.AlignLeft
+                    wrapMode: TextEdit.WrapAnywhere
+                    readOnly: true
+                    selectByMouse: true
+                    padding: 9
+                    font.family: "monospace"
+                    color: theme.foreground
+                    selectionColor: theme.colors.selection
+                    selectedTextColor: theme.foreground
+                    Accessible.name: qsTr("Activity Log")
+                    background: null
+                }
             }
-        }
-        Label {
-            Layout.fillWidth: true
-            visible: backend.environmentLog.length === 0
-            text: qsTr("No environment activity yet.")
-            wrapMode: Text.Wrap
-            opacity: 0.72
-        }
-        Item {
-            visible: backend.environmentLog.length === 0
-            Layout.fillHeight: true
+
+            Label {
+                anchors.fill: parent
+                visible: backend.environmentLog.length === 0
+                text: qsTr("No environment activity yet.")
+                wrapMode: Text.Wrap
+                color: theme.colors.muted
+                padding: 9
+            }
         }
     }
 }

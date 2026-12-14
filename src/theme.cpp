@@ -1,4 +1,3 @@
-// Theme watching follows Omacut (MIT, David Heinemeier Hansson).
 #include "theme.h"
 
 #include <QDir>
@@ -7,234 +6,137 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <cmath>
 
+#include "portalfilepicker.h"
+
 namespace {
+constexpr qsizetype maxThemeSize = 32 * 1024;
 
-// Without Omarchy: a dark surface and Omarchy's fallback yellow.
-const QHash<QString, QColor> &fallbackColors() {
-    static const QHash<QString, QColor> colors{
-        {"accent", QColor("#FFD60A")},  {"background", QColor("#0e0e10")}, {"foreground", QColor("#e6e6e9")},
-        {"selection", QColor("#3a3a40")}, {"muted", QColor("#5c5c66")},    {"red", QColor("#f7768e")},
-        {"green", QColor("#9ece6a")},   {"yellow", QColor("#e0af68")},     {"orange", QColor("#ff9e64")},
-        {"blue", QColor("#7aa2f7")},    {"magenta", QColor("#bb9af7")},    {"cyan", QColor("#7dcfff")},
+// A partial override inherits a full, contrast-matched palette, even when it changes the mode.
+const QVariantMap &palette(bool light) {
+    static const QVariantMap dark{
+        {"background", QColor("#11111b")}, {"surface", QColor("#1b1c2b")}, {"toolbar", QColor("#171824")},
+        {"editor", QColor("#151622")}, {"output", QColor("#12131f")}, {"foreground", QColor("#ededf7")},
+        {"muted", QColor("#a7aac4")}, {"border", QColor("#36384f")}, {"accent", QColor("#b9a6ff")},
+        {"accentSoft", QColor("#302849")}, {"selection", QColor("#423560")}, {"red", QColor("#ff8b9e")},
+        {"green", QColor("#7adcc2")}, {"cyan", QColor("#86d8ff")}, {"amber", QColor("#ffc884")},
+        {"syntaxKeyword", QColor("#c8a9ff")}, {"syntaxDefinition", QColor("#8ddfff")},
+        {"syntaxDecorator", QColor("#ffb4a7")}, {"syntaxBuiltin", QColor("#9cc7ff")},
+        {"syntaxString", QColor("#9de6c6")}, {"syntaxNumber", QColor("#ffc58b")},
+        {"syntaxComment", QColor("#8e93b0")}, {"syntaxOperator", QColor("#e8b3fb")},
     };
-    return colors;
-}
-
-// Older and hand-made themes name some colors differently. Each key takes the
-// first of its other names the theme has, in the order omarchy-theme-color
-// (Omarchy's full resolver) tries them.
-const QList<QStringList> &aliases() {
-    static const QList<QStringList> aliases{
-        {"background", "bg", "color0"}, {"foreground", "fg", "color7"}, {"red", "color1"},
-        {"green", "color2"}, {"yellow", "color3"}, {"blue", "color4"}, {"magenta", "color5", "purple"},
-        {"cyan", "color6"}, {"muted", "color8", "dark_foreground"},
-        {"selection", "selection_background", "color8", "background"}, {"orange", "yellow"},
+    static const QVariantMap daylight{
+        {"background", QColor("#f2f1f9")}, {"surface", QColor("#ffffff")}, {"toolbar", QColor("#eceaf6")},
+        {"editor", QColor("#f8f7fd")}, {"output", QColor("#f0eef9")}, {"foreground", QColor("#252239")},
+        {"muted", QColor("#605d77")}, {"border", QColor("#c9c4dc")}, {"accent", QColor("#6040b0")},
+        {"accentSoft", QColor("#e9e1fa")}, {"selection", QColor("#dacbf6")}, {"red", QColor("#a0294d")},
+        {"green", QColor("#166a57")}, {"cyan", QColor("#005e7b")}, {"amber", QColor("#804717")},
+        {"syntaxKeyword", QColor("#642bab")}, {"syntaxDefinition", QColor("#005f7d")},
+        {"syntaxDecorator", QColor("#a13e37")}, {"syntaxBuiltin", QColor("#234d9c")},
+        {"syntaxString", QColor("#086645")}, {"syntaxNumber", QColor("#894815")},
+        {"syntaxComment", QColor("#646781")}, {"syntaxOperator", QColor("#7b3795")},
     };
-    return aliases;
+    return light ? daylight : dark;
 }
 
-double luminance(const QColor &c) {
-    auto linear = [](double v) { return v <= .04045 ? v / 12.92 : std::pow((v + .055) / 1.055, 2.4); };
-    return .2126 * linear(c.redF()) + .7152 * linear(c.greenF()) + .0722 * linear(c.blueF());
+double luminance(const QColor &color) {
+    const auto linear = [](double value) { return value <= .04045 ? value / 12.92 : std::pow((value + .055) / 1.055, 2.4); };
+    return .2126 * linear(color.redF()) + .7152 * linear(color.greenF()) + .0722 * linear(color.blueF());
+}
 }
 
-int fontSize(const QString &path, int fallback) {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
-        return fallback;
-    static const QRegularExpression baseSize("^base-size\\s*=\\s*(\\d+)\\s*(?:#.*)?$");
-    bool fontSection = false;
-    while (!file.atEnd()) {
-        const auto line = QString::fromUtf8(file.readLine()).trimmed();
-        if (line.startsWith('['))
-            fontSection = line.section('#', 0, 0).trimmed() == "[font]";
-        else if (fontSection) {
-            const auto match = baseSize.match(line);
-            if (match.hasMatch())
-                return qBound(8, match.capturedView(1).toInt(), 40);
-        }
-    }
-    return fallback;
-}
-
-} // namespace
-
-Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, const QString &hyprlandEvents)
+Theme::Theme(const QString &settingsDirectory, QObject *parent)
     : QObject(parent),
-      m_directory(directory.isEmpty() ? QDir::homePath() + "/.local/state/omarchy/current" : directory),
-      m_shellDirectory(directory.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::ConfigLocation) + "/omarchy" : directory) {
-    m_debounce.setSingleShot(true);
-    m_debounce.setInterval(80);
-    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_debounce.start(); });
-    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this] { m_debounce.start(); });
-    connect(&m_debounce, &QTimer::timeout, this, &Theme::reload);
-
-    // Corners follow Hyprland's effective rounding, which themes and personal
-    // overrides can both set, so ask hyprctl rather than reading its config.
-    // Without Hyprland the corners stay sharp, like Omarchy's default.
-    const bool hyprland = directory.isEmpty() && !qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE");
-    m_hyprctl = !hyprctl.isEmpty() ? hyprctl : hyprland ? QStandardPaths::findExecutable("hyprctl") : QString();
-    m_roundingTimeout.setSingleShot(true);
-    m_roundingTimeout.setInterval(500);
-    connect(&m_roundingTimeout, &QTimer::timeout, &m_roundingProcess, &QProcess::kill);
-    connect(&m_roundingProcess, &QProcess::errorOccurred, this, [this] { m_roundingTimeout.stop(); });
-    connect(&m_roundingProcess, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
-        m_roundingTimeout.stop();
-        const auto value = QJsonDocument::fromJson(m_roundingProcess.readAllStandardOutput()).object().value("int");
-        if (code == 0 && status == QProcess::NormalExit && value.isDouble() && value.toInt(-1) >= 0
-            && value.toInt() != m_radius) {
-            m_radius = value.toInt();
-            emit changed();
-        }
-        if (m_roundingAgain) {
-            m_roundingAgain = false;
-            refreshRounding();
-        }
-    });
-
-    // Hyprland announces a reload on its event socket once the new values are
-    // in effect (a theme switch, the user's own config), so ask again then
-    // rather than polling.
-    const QString events = !hyprlandEvents.isEmpty() ? hyprlandEvents
-                         : hyprland ? qEnvironmentVariable("XDG_RUNTIME_DIR") + "/hypr/"
-                                          + qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE") + "/.socket2.sock"
-                                    : QString();
-    connect(&m_events, &QLocalSocket::readyRead, this, [this] {
-        while (m_events.canReadLine())
-            if (m_events.readLine().startsWith("configreloaded>>"))
-                refreshRounding();
-    });
-    // Asked again on every connection, since a reload may have come between.
-    connect(&m_events, &QLocalSocket::connected, this, [this] {
-        m_reconnect.setInterval(1000);
-        refreshRounding();
-    });
-    // A socket that can't be reached or drops is tried again, less often each time.
-    m_reconnect.setSingleShot(true);
-    m_reconnect.setInterval(1000);
-    connect(&m_events, &QLocalSocket::disconnected, &m_reconnect, qOverload<>(&QTimer::start));
-    connect(&m_events, &QLocalSocket::errorOccurred, &m_reconnect, qOverload<>(&QTimer::start));
-    connect(&m_reconnect, &QTimer::timeout, this, [this, events] {
-        m_reconnect.setInterval(std::min(m_reconnect.interval() * 2, 60000));
-        m_events.abort();
-        m_events.connectToServer(events, QIODevice::ReadOnly);
-    });
-    if (!events.isEmpty())
-        m_events.connectToServer(events, QIODevice::ReadOnly);
-    refreshRounding();
-    reload();
+      m_path(QDir(settingsDirectory.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation)
+                                             : settingsDirectory).filePath("theme.json")),
+      m_colors(palette(false)) {
+    if (QFileInfo::exists(m_path))
+        applyFile(m_path, false);
 }
 
-Theme::~Theme() {
-    // Nothing reconnects or asks again while the members go.
-    m_events.disconnect();
-    m_roundingProcess.disconnect();
-    if (m_roundingProcess.state() != QProcess::NotRunning) {
-        m_roundingProcess.kill();
-        m_roundingProcess.waitForFinished(1000);
-    }
+QString Theme::name() const {
+    return !m_overridden ? QStringLiteral("Midnight Iris") : m_name.isEmpty() ? tr("Custom Theme") : m_name;
 }
 
-void Theme::refreshRounding() {
-    if (m_hyprctl.isEmpty())
-        return;
-    // A query still running may have read the value from before the reload.
-    if (m_roundingProcess.state() != QProcess::NotRunning) {
-        m_roundingAgain = true;
-        return;
-    }
-    m_roundingProcess.start(m_hyprctl, {"-j", "getoption", "decoration:rounding"});
-    m_roundingTimeout.start();
-}
-
-// Every `key = "#rrggbb"` in a colors.toml, quoted or bare, with or without a
-// trailing comment, and whether the theme is light: its `mode`, a light.mode
-// file beside it, or failing both a light background, as Omarchy decides it.
-Theme::Palette Theme::readThemeColors(const QString &path) {
-    Palette palette;
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly))
-        return palette;
-    static const QRegularExpression entry(R"re(^\s*([a-z0-9_]+)\s*=\s*(["']?)(#[0-9a-fA-F]{6}|light|dark)\2\s*(#.*)?$)re");
-    QHash<QString, QString> modes;
-    while (!file.atEnd()) {
-        const auto match = entry.match(QString::fromUtf8(file.readLine()).trimmed());
-        if (!match.hasMatch())
-            continue;
-        const QString key = match.captured(1), value = match.captured(3);
-        if (value.startsWith('#'))
-            palette.colors.insert(key, QColor(value));
-        else
-            modes.insert(key, value);
-    }
-    for (const QStringList &names : aliases())
-        for (const QString &name : names.mid(1))
-            if (!palette.colors.contains(names.first()) && palette.colors.contains(name))
-                palette.colors.insert(names.first(), palette.colors.value(name));
-
-    QString mode = modes.value("mode", modes.value("theme_type"));
-    if (mode.isEmpty() && QFileInfo::exists(QFileInfo(path).absolutePath() + "/light.mode"))
-        mode = "light";
-    if (mode.isEmpty() && palette.colors.contains("background")) {
-        const QColor background = palette.colors.value("background");
-        mode = background.red() + background.green() + background.blue() > 382 ? "light" : "dark";
-    }
-    palette.light = mode == "light";
-    return palette;
-}
-
-QColor Theme::color(const QString &key) const {
-    if (const auto it = m_colors.constFind(key); it != m_colors.constEnd())
-        return *it;
-    return fallbackColors().value(key, fallbackColors().value("foreground"));
-}
-
-QVariantMap Theme::colors() const {
-    QVariantMap colors;
-    for (auto it = fallbackColors().begin(); it != fallbackColors().end(); ++it)
-        colors.insert(it.key(), it.value());
-    for (auto it = m_colors.begin(); it != m_colors.end(); ++it)
-        colors.insert(it.key(), it.value());
-    return colors;
-}
-
-// Black or white, whichever reads on the accent (WCAG relative luminance).
 QColor Theme::accentForeground() const {
-    return luminance(accent()) > .179 ? QColor("black") : QColor("white");
+    return luminance(accent()) > .179 ? QColor(Qt::black) : QColor(Qt::white);
 }
 
-void Theme::reload() {
-    const auto paths = m_watcher.files() + m_watcher.directories();
-    if (!paths.isEmpty())
-        m_watcher.removePaths(paths);
+bool Theme::fail(QString message) {
+    m_problem = std::move(message);
+    emit changed();
+    return false;
+}
 
-    // A theme switch replaces symlinks and files, so watch the parents too and
-    // re-arm after every change. Watching the nearest existing ancestor means
-    // installing Omarchy later works without restarting the app.
-    QString ancestor = m_directory;
-    while (!QFileInfo::exists(ancestor) && ancestor != "/")
-        ancestor = QFileInfo(ancestor).absolutePath();
-    QString configAncestor = m_shellDirectory;
-    while (!QFileInfo::exists(configAncestor) && configAncestor != "/")
-        configAncestor = QFileInfo(configAncestor).absolutePath();
-    QStringList candidates{ancestor, QFileInfo(ancestor).absolutePath(), m_directory,
-                           m_directory + "/theme", m_directory + "/theme/colors.toml", m_directory + "/theme/shell.toml",
-                           configAncestor, m_shellDirectory + "/shell.toml"};
-    candidates.removeDuplicates();
-    for (const auto &path : candidates)
-        if (QFileInfo::exists(path))
-            m_watcher.addPath(path);
+bool Theme::applyFile(const QString &path, bool persist) {
+    if (!QFileInfo(path).isFile())
+        return fail(tr("Select a regular JSON theme file."));
+    QFile input(path);
+    if (!input.open(QIODevice::ReadOnly))
+        return fail(tr("Could not read the theme: %1").arg(input.errorString()));
+    const QByteArray bytes = input.read(maxThemeSize + 1);
+    if (input.error() != QFileDevice::NoError)
+        return fail(tr("Could not read the theme: %1").arg(input.errorString()));
+    if (bytes.size() > maxThemeSize)
+        return fail(tr("Theme files must be at most 32 KB."));
+    input.close();
 
-    const Palette palette = readThemeColors(m_directory + "/theme/colors.toml");
-    const bool light = palette.colors.isEmpty() ? false : palette.light;
-    const int size = fontSize(m_shellDirectory + "/shell.toml", fontSize(m_directory + "/theme/shell.toml", 12));
-    if (palette.colors != m_colors || light != m_light || size != m_textSize) {
-        m_colors = palette.colors;
-        m_light = light;
-        m_textSize = size;
-        emit changed();
+    const auto theme = QJsonDocument::fromJson(bytes).object();
+    const auto values = theme.value("colors").toObject();
+    if (values.isEmpty())
+        return fail(tr("A theme must be a JSON object with a non-empty colors object."));
+    static const QRegularExpression hexColor("^#[0-9a-fA-F]{6}$");
+    QVariantMap overrides;
+    for (auto it = values.begin(); it != values.end(); ++it) {
+        if (!palette(false).contains(it.key()) || !hexColor.match(it.value().toString()).hasMatch())
+            return fail(tr("Invalid theme color: %1. Use a known color name and #RRGGBB.").arg(it.key()));
+        overrides.insert(it.key(), QColor(it.value().toString()));
     }
+    const bool light = overrides.contains("background") && luminance(overrides.value("background").value<QColor>()) > .37;
+    auto next = palette(light);
+    for (auto it = overrides.cbegin(); it != overrides.cend(); ++it)
+        next.insert(it.key(), it.value());
+
+    if (persist) {
+        if (!QDir().mkpath(QFileInfo(m_path).absolutePath()))
+            return fail(tr("Could not create the app theme settings directory."));
+        QSaveFile file(m_path);
+        file.setDirectWriteFallback(false);
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+            return fail(tr("Could not save the theme: %1").arg(file.errorString()));
+    }
+
+    m_colors = std::move(next);
+    m_name = theme.value("name").toString().trimmed().left(80);
+    m_problem.clear();
+    m_overridden = true;
+    m_light = light;
+    emit changed();
+    return true;
+}
+
+void Theme::chooseOverride() {
+    if (!m_picker) {
+        m_picker = new PortalFilePicker(this);
+        connect(m_picker, &PortalFilePicker::themeSelected, this, [this](const QUrl &url) { applyFile(url.toLocalFile(), true); });
+        connect(m_picker, &FilePicker::failed, this, &Theme::fail);
+    }
+    m_picker->openTheme();
+}
+
+void Theme::reset() {
+    QFile file(m_path);
+    if (file.exists() && !file.remove()) {
+        fail(tr("Could not reset the theme: %1").arg(file.errorString()));
+        return;
+    }
+    m_colors = palette(false);
+    m_name.clear();
+    m_problem.clear();
+    m_overridden = false;
+    m_light = false;
+    emit changed();
 }

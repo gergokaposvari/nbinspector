@@ -11,5 +11,5 @@ class Presentation final : public QObject {
 public:
     static QVariantList outputs(const QJsonArray &outputs);
     static QString markdown(const QString &source);
-    static void highlightPython(QQuickTextDocument *document, bool enabled);
+    static void highlightPython(QQuickTextDocument *document, bool enabled, const QVariantMap &colors);
 };

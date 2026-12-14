@@ -4,6 +4,7 @@
 #include <QIcon>
 #include <QJsonDocument>
 #include <QKeySequence>
+#include <QLocale>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -15,7 +16,6 @@
 
 #include "backend.h"
 #include "theme.h"
-#include "translator.h"
 
 namespace {
 constexpr auto version = "0.1.0";
@@ -23,7 +23,7 @@ constexpr auto version = "0.1.0";
 int command(const QStringList &args) {
     QTextStream out(stdout), err(stderr);
     if (args == QStringList{"--help"} || args == QStringList{"-h"}) {
-        out << "Usage:\n  nbinspect [open] [FILE.ipynb]\n"
+        out << "Usage:\n  nbinspect [FILE.ipynb]\n  nbinspect open [--theme THEME.json] [FILE.ipynb]\n"
                "  nbinspect check [--json] FILE.ipynb\n  nbinspect skill install\n";
         return 0;
     }
@@ -91,13 +91,21 @@ int main(int argc, char *argv[]) {
         QCoreApplication app(argc, argv);
         return command(args);
     }
-    if (first == "open")
+    QString themeFile;
+    if (first == "open") {
         args.removeFirst();
-    if (args.size() > 1) {
-        QTextStream(stderr) << "Usage: nbinspect [open] [FILE.ipynb]\n";
+        if (args.value(0) == "--theme" && args.size() >= 2 && !args.at(1).startsWith('-')) {
+            themeFile = args.at(1);
+            args = args.mid(2);
+        }
+    }
+    if (args.size() > 1 || args.value(0).startsWith('-')) {
+        QTextStream(stderr) << "Usage: nbinspect open [--theme THEME.json] [FILE.ipynb]\n";
         return 1;
     }
+    QLocale::setDefault(QLocale(QLocale::English, QLocale::UnitedStates));
     QGuiApplication app(argc, argv);
+    app.setLayoutDirection(Qt::LeftToRight);
     app.setApplicationName("nbinspect");
     app.setApplicationVersion(version);
 
@@ -109,19 +117,13 @@ int main(int argc, char *argv[]) {
 
     QQuickStyle::setStyle("Material");
 
-    // Installed before anything is translated, and every qsTr() binding is
-    // re-evaluated when the Omarchy language changes.
-    Translator translator;
-    app.installTranslator(&translator);
-
     Theme theme;
+    if (!themeFile.isEmpty())
+        theme.applyFile(themeFile, false);
     Backend backend;
 
     QQmlApplicationEngine engine;
-    QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
-    QObject::connect(&translator, &Translator::changed, &backend, &Backend::refreshLanguage);
     QObject::connect(&backend, &Backend::quitApproved, &app, &QCoreApplication::quit);
-    engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);
     engine.load(QUrl("qrc:/Main.qml"));

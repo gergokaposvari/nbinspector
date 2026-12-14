@@ -77,6 +77,13 @@ void PortalFilePicker::saveNotebook(const QString &suggestedPath) {
                  {"current_name", target.fileName()}, {"filters", QVariant::fromValue(Filters{notebooks})}}, Action::Save);
 }
 
+void PortalFilePicker::openTheme() {
+    const Filter themes{tr("JSON themes"), {{0, "*.json"}}};
+    requestFile("OpenFile", tr("Import Theme"),
+                {{"modal", true}, {"current_folder", portalFolder(QDir::homePath())},
+                 {"filters", QVariant::fromValue(Filters{themes})}}, Action::Theme);
+}
+
 bool PortalFilePicker::connectToRequestPath(const QString &path) {
     m_pendingPath = path;
     return QDBusConnection::sessionBus().connect(service, path, requestInterface, "Response",
@@ -149,11 +156,13 @@ void PortalFilePicker::handleResponse(uint response, const QVariantMap &results)
     if (response == 1) {
         emit cancelled();
     } else if (response != 0 || uris.isEmpty() || !QUrl(uris.first()).isLocalFile()) {
-        emit failed(tr("The portal did not return a local notebook file."));
+        emit failed(tr("The portal did not return a local file."));
     } else if (action == Action::Open) {
         emit openSelected(QUrl(uris.first()));
     } else if (action == Action::Save) {
         emit saveSelected(QUrl(uris.first()));
+    } else if (action == Action::Theme) {
+        emit themeSelected(QUrl(uris.first()));
     }
 }
 

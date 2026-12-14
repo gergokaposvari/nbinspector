@@ -49,7 +49,6 @@ public:
     void setSelected(int row);
     void openPath(const QString &path);
     void savePath(const QString &path);
-    void refreshLanguage();
 
     Q_INVOKABLE void requestOpen();
     Q_INVOKABLE void requestNew();
@@ -62,7 +61,7 @@ public:
     Q_INVOKABLE void saveAs();
     Q_INVOKABLE void setSource(const QString &key, const QString &text);
     Q_INVOKABLE void setEditorSource(const QString &key, QQuickTextDocument *document);
-    Q_INVOKABLE void highlightPython(QQuickTextDocument *document, bool enabled);
+    Q_INVOKABLE void highlightPython(QQuickTextDocument *document, bool enabled, const QVariantMap &colors);
     Q_INVOKABLE void addCell(const QString &kind);
     Q_INVOKABLE void moveCell(const QString &key, int offset);
     Q_INVOKABLE void deleteCell(const QString &key);

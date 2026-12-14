@@ -4,19 +4,20 @@ import QtQuick.Controls.Material
 
 Dialog {
     id: dialog
-    property bool rightToLeft: false
 
     anchors.centerIn: Overlay.overlay
-    width: Math.min(480, parent ? parent.width - 32 : 480)
-    padding: 18
+    width: Math.min(500, parent ? parent.width - 32 : 500)
+    padding: 20
     modal: true
     focus: true
     closePolicy: Popup.CloseOnEscape
     Material.roundedScale: theme.radius
 
+    Overlay.modal: Rectangle { color: "#990b0d17" }
+
     background: Rectangle {
-        color: theme.background
-        border.color: Qt.alpha(theme.foreground, 0.24)
+        color: theme.colors.surface
+        border.color: theme.colors.border
         radius: theme.radius
     }
 
@@ -24,9 +25,10 @@ Dialog {
         text: dialog.title
         textFormat: Text.PlainText
         wrapMode: Text.Wrap
-        font.bold: true
-        padding: 18
-        bottomPadding: 4
-        LayoutMirroring.enabled: dialog.rightToLeft
+        color: theme.foreground
+        font.pixelSize: Math.round(theme.textSize * 1.3)
+        font.weight: Font.DemiBold
+        padding: 20
+        bottomPadding: 0
     }
 }

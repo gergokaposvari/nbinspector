@@ -6,33 +6,28 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QLocalServer>
-#include <QLocalSocket>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickItem>
 #include <QQuickStyle>
+#include <QQuickTextDocument>
 #include <QQuickWindow>
-#include <QRegularExpression>
 #include <QTemporaryDir>
+#include <QTextBlock>
+#include <QTextDocument>
+#include <QTextLayout>
 #include <QtTest>
 
 #include "backend.h"
 #include "filepicker.h"
 #include "presentation.h"
 #include "theme.h"
-#include "translator.h"
 
 namespace {
 
 bool write(const QString &path, const QByteArray &contents) {
     QFile file(path);
     return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
-}
-
-int lines(const QString &path) {
-    QFile file(path);
-    return file.open(QIODevice::ReadOnly) ? file.readAll().count('\n') : 0;
 }
 
 // The window's item with this objectName. What a Repeater, ListView or Loader
@@ -48,18 +43,17 @@ QQuickItem *item(QQuickItem *from, const QString &name) {
     return nullptr;
 }
 
-// A hyprctl that answers with response.json beside it and counts its calls.
-QString fakeHyprctl(const QString &directory) {
-    const QString command = directory + "/hyprctl";
-    write(command, "#!/bin/bash\necho >> '" + directory.toUtf8() + "/calls'\ncat '" + directory.toUtf8()
-                       + "/response.json'\n");
-    QFile::setPermissions(command, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
-    return command;
-}
-
-QJsonObject readCatalog(const QString &path) {
-    QFile file(path);
-    return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+QColor tokenColor(QQuickItem *item, int line, int column) {
+    auto *quickDocument = item ? item->property("textDocument").value<QQuickTextDocument *>() : nullptr;
+    if (!quickDocument)
+        return {};
+    const auto block = quickDocument->textDocument()->findBlockByNumber(line);
+    if (!block.isValid())
+        return {};
+    for (const auto &span : block.layout()->formats())
+        if (column >= span.start && column < span.start + span.length)
+            return span.format.foreground().color();
+    return {};
 }
 
 class TestPicker final : public FilePicker {
@@ -69,111 +63,6 @@ public:
     void saveNotebook(const QString &) override { emit saveSelected(QUrl::fromLocalFile(path)); }
     QString path;
 };
-
-// The placeholders in a text, sorted: %1 to %99, and the count (%n, %Ln).
-QStringList placeholders(const QString &text) {
-    static const QRegularExpression placeholder("%L?(?:[1-9][0-9]?|n)");
-    QStringList found;
-    for (auto it = placeholder.globalMatch(text); it.hasNext();)
-        found << it.next().captured();
-    found.sort();
-    return found;
-}
-
-// Every text the sources hand to qsTr() or tr(), and whether a call passes it
-// a count. It walks the code a token at a time, so a string never hides a
-// comment or the other way round, C++'s adjacent literals join, and QML's
-// single quotes count. A text that isn't a literal can't be in a catalog.
-QMap<QString, bool> translatables(const QString &folder, QStringList *problems) {
-    QMap<QString, bool> found;
-    for (const QFileInfo &info : QDir(folder).entryInfoList({"*.qml", "*.js", "*.cpp", "*.h"}, QDir::Files)) {
-        QFile file(info.filePath());
-        if (!file.open(QIODevice::ReadOnly))
-            continue;
-        const QString code = QString::fromUtf8(file.readAll());
-        qsizetype i = 0;
-        auto literal = [&](QString *text) {
-            const QChar quote = code[i++];
-            for (; i < code.size() && code[i] != quote; ++i) {
-                if (code[i] == '\\' && i + 1 < code.size()) {
-                    const QChar escaped = code[++i];
-                    const int digits = escaped == 'u' ? 4 : escaped == 'x' ? 2 : 0;
-                    bool hex = false;
-                    const ushort unit = code.mid(i + 1, digits).toUShort(&hex, 16);
-                    if (digits && hex) {
-                        *text += QChar(unit);
-                        i += digits;
-                    } else {
-                        *text += escaped == 'n' ? QChar('\n') : escaped == 't' ? QChar('\t') : escaped;
-                    }
-                } else {
-                    *text += code[i];
-                }
-            }
-            ++i;
-        };
-        auto skipSpace = [&] {
-            while (i < code.size() && code[i].isSpace())
-                ++i;
-        };
-        while (i < code.size()) {
-            const QChar c = code[i];
-            if (code.mid(i, 2) == "//") {
-                i = code.indexOf('\n', i);
-                if (i < 0)
-                    break;
-            } else if (code.mid(i, 2) == "/*") {
-                i = code.indexOf("*/", i + 2);
-                if (i < 0)
-                    break;
-                i += 2;
-            } else if (c == '"' || c == '\'') {
-                QString skipped;
-                literal(&skipped);
-            } else if (c.isLetter() || c == '_') {
-                const qsizetype start = i;
-                while (i < code.size() && (code[i].isLetterOrNumber() || code[i] == '_'))
-                    ++i;
-                const QString word = code.mid(start, i - start);
-                skipSpace();
-                if ((word != "qsTr" && word != "tr") || i >= code.size() || code[i] != '(')
-                    continue;
-                ++i;
-                skipSpace();
-                if (i >= code.size() || (code[i] != '"' && code[i] != '\'')) {
-                    *problems << info.fileName() + ": not a literal: " + code.mid(start, 40);
-                    continue;
-                }
-                QString text;
-                do {
-                    literal(&text);
-                    skipSpace();
-                } while (i < code.size() && code[i] == '"');
-                // The arguments after the text, to the call's closing parenthesis.
-                int depth = 0, commas = 0;
-                while (i < code.size()) {
-                    const QChar d = code[i];
-                    if (d == '"' || d == '\'') {
-                        QString skipped;
-                        literal(&skipped);
-                        continue;
-                    }
-                    if (d == '(' || d == '[' || d == '{')
-                        ++depth;
-                    else if ((d == ')' || d == ']' || d == '}') && depth-- == 0)
-                        break;
-                    else if (d == ',' && depth == 0)
-                        ++commas;
-                    ++i;
-                }
-                found[text] = found.value(text) || commas >= 2;
-            } else {
-                ++i;
-            }
-        }
-    }
-    return found;
-}
 
 } // namespace
 
@@ -248,208 +137,41 @@ private slots:
         QVERIFY(!markdown.contains("<img", Qt::CaseInsensitive));
     }
 
-    void themeFallsBack() {
-        QTemporaryDir dir;
-        Theme theme(dir.path());
-        QCOMPARE(theme.accent(), QColor("#FFD60A"));
-        QCOMPARE(theme.accentForeground(), QColor("black"));
-        QVERIFY(!theme.light());
-        QCOMPARE(theme.radius(), 0);
-    }
-
-    void themeFollowsShellTextSize() {
+    void themeOverridePersistsOnlyWhenChosen() {
         QTemporaryDir dir;
         QVERIFY(QDir(dir.path()).mkdir("theme"));
-        QVERIFY(write(dir.filePath("theme/shell.toml"), "[font]\nbase-size = 15\n"));
+        QVERIFY(write(dir.filePath("theme/colors.toml"), "mode = \"light\"\naccent = \"#000000\"\n"));
         Theme theme(dir.path());
-        QCOMPARE(theme.textSize(), 15);
-        QVERIFY(write(dir.filePath("shell.toml"), "[other]\nbase-size = 30\n[font] # override\nbase-size = 18\n"));
-        QTRY_COMPARE(theme.textSize(), 18);
-    }
+        QCOMPARE(theme.name(), QString("Midnight Iris"));
+        QVERIFY(!theme.overridden());
+        QVERIFY(!theme.light());
 
-    void themeReadsThePalette() {
-        QTemporaryDir dir;
-        QVERIFY(QDir(dir.path()).mkpath("theme"));
-        QVERIFY(write(dir.path() + "/theme/colors.toml", "mode = \"light\"\n"
-                                                         "theme_type = \"dark\"\n"
-                                                         "accent = \"#112233\"\n"
-                                                         "bg = #fafafa # paper\n"
-                                                         "foreground = '#202020'\n"
-                                                         "color1 = \"#aa0000\"\n"));
-
-        Theme theme(dir.path());
-        QCOMPARE(theme.accent(), QColor("#112233"));
-        QCOMPARE(theme.accentForeground(), QColor("white"));
-        QCOMPARE(theme.background(), QColor("#fafafa"));
-        QCOMPARE(theme.foreground(), QColor("#202020"));
-        QCOMPARE(theme.colors().value("red").value<QColor>(), QColor("#aa0000"));
+        const auto candidate = dir.filePath("palette.json");
+        QVERIFY(write(candidate, R"({"name":"Paper","colors":{"background":"#faf7f0","accent":"#285045"}})"));
+        QVERIFY(theme.applyFile(candidate, false));
+        QCOMPARE(theme.background(), QColor("#faf7f0"));
+        QCOMPARE(theme.accentForeground(), QColor(Qt::white));
         QVERIFY(theme.light());
-    }
+        QVERIFY(Theme(dir.path()).background() != theme.background());
+        QVERIFY(!QFile::exists(dir.filePath("theme.json")));
 
-    void themeAsksHyprlandAgainOnlyWhenItReloads() {
-        // The fake Hyprland lives outside the theme directory, whose changes
-        // the Theme also follows.
-        QTemporaryDir dir, hypr;
-        const QString command = fakeHyprctl(hypr.path());
-        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":4}"));
-        QLocalServer events;
-        QVERIFY(events.listen(hypr.filePath("events.sock")));
+        QVERIFY(theme.applyFile(candidate, true));
+        QVERIFY(write(candidate, R"({"colors":{"syntaxKeyword":"not-a-color"}})"));
+        QVERIFY(!theme.applyFile(candidate, true));
+        QVERIFY(!theme.problem().isEmpty());
+        QCOMPARE(theme.name(), QString("Paper"));
 
-        // Once on start, and once more when the event socket connects.
-        Theme theme(dir.path(), nullptr, command, events.fullServerName());
-        QTRY_VERIFY(events.hasPendingConnections());
-        QLocalSocket *hyprland = events.nextPendingConnection();
-        QTRY_COMPARE(lines(hypr.filePath("calls")), 2);
-        QTRY_COMPARE(theme.radius(), 4);
-
-        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":10}"));
-        QTest::qWait(300);
-        QCOMPARE(lines(hypr.filePath("calls")), 2);
-        // Events arrive in pieces; only a whole configreloaded line counts.
-        hyprland->write("activewindow>>kitty,~\nconfigrel");
-        hyprland->flush();
-        QTest::qWait(100);
-        QCOMPARE(lines(hypr.filePath("calls")), 2);
-        hyprland->write("oaded>>\n");
-        QTRY_COMPARE(theme.radius(), 10);
-        QCOMPARE(lines(hypr.filePath("calls")), 3);
-    }
-
-    void themeReachesHyprlandOnceItListens() {
-        QTemporaryDir dir, hypr;
-        const QString command = fakeHyprctl(hypr.path());
-        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":4}"));
-        Theme theme(dir.path(), nullptr, command, hypr.filePath("events.sock"));
-        QTRY_COMPARE(theme.radius(), 4);
-
-        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":8}"));
-        QLocalServer events;
-        QVERIFY(events.listen(hypr.filePath("events.sock")));
-        QTRY_VERIFY_WITH_TIMEOUT(events.hasPendingConnections(), 5000);
-        QTRY_COMPARE(theme.radius(), 8);
-    }
-
-    void translatorFallsBackToEnglish() {
-        QTemporaryDir dir;
-        Translator translator(dir.path() + "/language", dir.path());
-        QCOMPARE(translator.language(), QString("en"));
-        QVERIFY(translator.translate("Main", "Save").isNull());
-    }
-
-    void translatorFollowsTheLanguageFile() {
-        QTemporaryDir dir;
-        QVERIFY(write(dir.path() + "/language", "pt-BR\n"));
-        QVERIFY(write(dir.path() + "/pt.json", R"({"Save": "Guardar", "Open": "Abrir"})"));
-        QVERIFY(write(dir.path() + "/pt-BR.json", R"({"Save": "Salvar"})"));
-
-        Translator translator(dir.path() + "/language", dir.path());
-        QCOMPARE(translator.language(), QString("pt-BR"));
-        QCOMPARE(translator.translate("Main", "Save"), QString("Salvar"));
-        QCOMPARE(translator.translate("Main", "Open"), QString("Abrir"));
-        QVERIFY(translator.translate("Main", "Quit").isNull());
-    }
-
-    void translatorSeesAFirstPick() {
-        // Before the first pick there is no ~/.config/omarchy to watch.
-        QTemporaryDir dir;
-        QVERIFY(write(dir.path() + "/da.json", R"({"Save": "Gem"})"));
-        Translator translator(dir.path() + "/omarchy/language", dir.path());
-        QVERIFY(QDir(dir.path()).mkpath("omarchy"));
-        QVERIFY(write(dir.path() + "/omarchy/language", "da\n"));
-        QTRY_COMPARE(translator.translate("Main", "Save"), QString("Gem"));
-    }
-
-    void translatorPicksPluralForms() {
-        QTemporaryDir dir;
-        QVERIFY(write(dir.path() + "/language", "ru\n"));
-        QVERIFY(write(dir.path() + "/en.json", R"({"%n clips": {"one": "%n clip", "other": "%n clips"},
-                                                   "%n files": {"one": "%n file", "other": "%n files"}})"));
-        QVERIFY(write(dir.path() + "/ru.json", R"({"%n clips": {"one": "%n клип", "few": "%n клипа", "many": "%n клипов", "other": "%n клипа"}})"));
-
-        Translator translator(dir.path() + "/language", dir.path());
-        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 21), QString("%n клип"));
-        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 22), QString("%n клипа"));
-        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 25), QString("%n клипов"));
-        // An untranslated counted string falls back to English, with English rules.
-        QCOMPARE(translator.translate("Main", "%n files", nullptr, 21), QString("%n files"));
-    }
-
-    void englishCatalogListsEveryString() {
-        // en.json is what translators work from: every text the sources
-        // translate is in it, as itself or, when counted, as its English
-        // plural forms, and nothing else is.
-        const QString sources = QFileInfo(QFINDTESTDATA("../src/Main.qml")).absolutePath();
-        QStringList problems;
-        const QMap<QString, bool> used = translatables(sources, &problems);
-        const QJsonObject english = readCatalog(sources + "/i18n/en.json");
-        for (auto it = used.begin(); it != used.end(); ++it) {
-            const QJsonValue value = english.value(it.key());
-            if (value.isUndefined())
-                problems << "missing from en.json: " + it.key();
-            else if (it.value() && (value.toObject().keys() != QStringList{"one", "other"}
-                                    || value.toObject().value("other").toString() != it.key()))
-                problems << "counted, so needs its one and other forms: " + it.key();
-            else if (!it.value() && value.toString() != it.key())
-                problems << "should be itself: " + it.key();
-        }
-        for (const QString &key : english.keys())
-            if (!used.contains(key))
-                problems << "in en.json but no source translates it: " + key;
-        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
-    }
-
-    void catalogsMatchTheEnglishOne() {
-        // A catalog may lack a string (it shows in English meanwhile), but what
-        // it has translates something in en.json, with the same placeholders,
-        // and a counted string has every form its language uses.
-        const QString folder = QFileInfo(QFINDTESTDATA("../src/i18n/en.json")).absolutePath();
-        const QJsonObject english = readCatalog(folder + "/en.json");
-        QStringList problems;
-        for (const QFileInfo &file : QDir(folder).entryInfoList({"*.json"}, QDir::Files)) {
-            const QString code = file.completeBaseName();
-            const QJsonObject catalog = readCatalog(file.filePath());
-            if (catalog.isEmpty())
-                problems << code + ": not a JSON object, or empty";
-            // Some languages reach a form only at a million ("many" in French).
-            QSet<QString> categories{"other", Translator::pluralCategory(code, 1000000)};
-            for (long long n = 0; n <= 1000; ++n)
-                categories << Translator::pluralCategory(code, n);
-            for (auto it = catalog.begin(); it != catalog.end(); ++it) {
-                const QString where = code + ": " + it.key() + ": ";
-                const QJsonValue source = english.value(it.key());
-                if (source.isUndefined()) {
-                    problems << where + "not in en.json";
-                } else if (source.isString()) {
-                    if (!it.value().isString() || it.value().toString().isEmpty())
-                        problems << where + "needs a translation";
-                    else if (placeholders(it.value().toString()) != placeholders(it.key()))
-                        problems << where + "has other placeholders than the English";
-                } else {
-                    const QJsonObject forms = it.value().toObject();
-                    const QStringList wanted = placeholders(source.toObject().value("other").toString());
-                    for (const QString &category : categories)
-                        if (forms.value(category).toString().isEmpty())
-                            problems << where + "needs its " + category + " form";
-                    // A form other than "other" may say its number in words.
-                    for (auto form = forms.begin(); form != forms.end(); ++form) {
-                        const QStringList has = placeholders(form.value().toString());
-                        QStringList needed = wanted;
-                        if (form.key() != "other")
-                            needed.removeIf([&](const QString &p) { return p.endsWith('n') && !has.contains(p); });
-                        if (has != needed)
-                            problems << where + form.key() + " has other placeholders than the English";
-                    }
-                }
-            }
-        }
-        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+        Theme reloaded(dir.path());
+        QCOMPARE(reloaded.background(), theme.background());
+        QCOMPARE(reloaded.accent(), QColor("#285045"));
+        reloaded.reset();
+        QVERIFY(!reloaded.overridden());
+        QVERIFY(!QFile::exists(dir.filePath("theme.json")));
+        QCOMPARE(Theme(dir.path()).name(), QString("Midnight Iris"));
     }
 
     void windowLoadsAndAnswersTheKeyboard() {
-        // A temp language and theme, so the test never depends on the desktop's.
         QTemporaryDir dir;
-        Translator translator(dir.path() + "/language");
-        QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
         TestPicker picker;
         picker.path = dir.filePath("draft.ipynb");
@@ -473,7 +195,6 @@ private slots:
             for (const auto &error : errors)
                 warnings << error.toString();
         });
-        engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
         engine.load(QUrl("qrc:/Main.qml"));
@@ -491,8 +212,24 @@ private slots:
         QTRY_VERIFY(view->property("currentItem").value<QQuickItem *>());
         QTRY_VERIFY(item(window->contentItem(), "imageOutput"));
         QTRY_COMPARE(item(window->contentItem(), "imageOutput")->property("status").toInt(), 1);
+        QTRY_COMPARE(tokenColor(item(window->contentItem(), "pythonPreview"), 0, 0),
+                     theme.colors().value("syntaxKeyword").value<QColor>());
+        auto *preview = item(window->contentItem(), "pythonPreview");
+        QCOMPARE(tokenColor(preview, 3, 4), theme.colors().value("syntaxString").value<QColor>());
+        QCOMPARE(tokenColor(preview, 4, 25), theme.colors().value("syntaxNumber").value<QColor>());
+        const auto candidate = dir.filePath("palette.json");
+        QVERIFY(write(candidate, R"({"colors":{"background":"#faf7f0","syntaxKeyword":"#5A315F"}})"));
+        QVERIFY(theme.applyFile(candidate, false));
+        QTRY_COMPARE(window->color(), QColor("#faf7f0"));
+        QTRY_COMPARE(tokenColor(item(window->contentItem(), "pythonPreview"), 0, 0), QColor("#5A315F"));
+        theme.reset();
         QVERIFY(!backend.kernelActive());
         QVERIFY(!backend.trusted());
+        view->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Down);
+        QTRY_COMPARE(backend.selected(), 1);
+        QTest::keyClick(window, Qt::Key_Up);
+        QTRY_COMPARE(backend.selected(), 0);
         QTest::keyClick(window, Qt::Key_F2);
         auto *editor = item(window->contentItem(), "cellEditor");
         QVERIFY(editor);
@@ -526,6 +263,9 @@ private slots:
         backend.setSelected(0);
         QTRY_VERIFY(view->property("currentItem").value<QQuickItem *>()
                     && view->property("currentItem").value<QQuickItem *>()->property("cellKind") == QStringLiteral("code"));
+        QTest::keyClick(window, Qt::Key_F2);
+        QTRY_VERIFY(editor->hasActiveFocus());
+        QTRY_COMPARE(tokenColor(editor, 0, 0), theme.colors().value("syntaxKeyword").value<QColor>());
         QTest::keyClick(window, Qt::Key_Return, Qt::ControlModifier);
         auto *trust = window->findChild<QObject *>("trustDialog");
         QVERIFY(trust);
@@ -543,7 +283,6 @@ private slots:
         QTRY_VERIFY(!help->property("visible").toBool());
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
-        QCoreApplication::removeTranslator(&translator);
     }
 
     void largeNotebookKeepsOnlyNearbyCellsAlive() {
@@ -559,11 +298,9 @@ private slots:
         }
         const auto path = dir.filePath("large.ipynb");
         QVERIFY(Notebook::write(path, fixture, {}).error.isEmpty());
-        Translator translator(dir.filePath("language"));
         Theme theme(dir.path());
         Backend backend;
         QQmlApplicationEngine engine;
-        engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
         QElapsedTimer elapsed;

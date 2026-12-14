@@ -1,9 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Notebook Inspector
-Name[da]=Notebook-editor
 Comment=Inspect, edit, and run Jupyter notebooks
-Comment[da]=Læs, redigér og kør Jupyter-notebooks
 Exec=nbinspect %f
 Icon=nbinspect
 Terminal=false
